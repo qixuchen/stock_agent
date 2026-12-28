@@ -1,0 +1,408 @@
+"""Isolated single-stage LLM session runner using OpenAI-compatible Chat Completions."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError
+
+from stock_agent.config import Settings
+from stock_agent.engine.pre_stage4_audit import PreStage4AuditResult, run_pre_stage4_audit
+from stock_agent.engine.stages import STAGES, render_stage_prompt
+from stock_agent.tools.toolkit import StageToolkit
+
+
+EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+SYSTEM_PROMPT_BASE = """你是一名严谨的机构级基本面证券分析师与估值建模专家。
+你当前处于多阶段隔离工作流中的单个独立阶段。
+严格遵守以下原则：
+1. 严格遵循提示词中的格式、标签（[事实]/[计算]/[第三方]）、STATUS 首行规则、篇幅与隔离要求。
+2. 禁止编造任何数字；缺失项必须先查验工具数据，确认无披露后再如实标“缺失”并注明查过的位置。
+3. 必须调用工具 `write_stage_artifact` 将最终产物写入指定文件名；阶段 3 必须先调用 `write_and_run_model` 运行 `03_model.py` 并确认退出码为 0。
+4. 仅使用系统明确提供给本阶段的输入文件与工具，不要猜测未提供的信息。
+"""
+
+
+@dataclass
+class StageExecutionResult:
+    stage_id: str
+    model: str
+    written_files: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    python_executed_ok: bool = False
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    turns: int = 0
+    final_message: str = ""
+
+
+class IsolatedStageSession:
+    """Runs one stage in a brand-new conversation with strict input & tool isolation."""
+
+    def __init__(
+        self,
+        stage_id: str,
+        company: str,
+        ticker: str,
+        run_dir: Path,
+        settings: Settings,
+        target_return_pct: float = 10.0,
+        margin_of_safety_pct: float = 30.0,
+        company_overrides: str = "",
+        max_turns: int = 32,
+        on_event: EventCallback | None = None,
+    ) -> None:
+        self.stage_id = stage_id
+        self.spec = STAGES[stage_id]
+        self.company = company
+        self.ticker = ticker.upper()
+        self.run_dir = run_dir
+        self.settings = settings
+        self.target_return_pct = target_return_pct
+        self.margin_of_safety_pct = margin_of_safety_pct
+        self.company_overrides = company_overrides
+        self.max_turns = max_turns
+        self.on_event = on_event
+
+    async def _emit(self, event_type: str, **payload: Any) -> None:
+        if self.on_event:
+            await self.on_event(
+                {
+                    "type": event_type,
+                    "stage": self.stage_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    **payload,
+                }
+            )
+
+    def build_initial_messages(self, extra_audit_banner: str = "") -> list[dict[str, Any]]:
+        """Assemble fresh isolated messages containing ONLY allowed input files."""
+        stage_prompt = render_stage_prompt(
+            stage_id=self.stage_id,
+            prompts_dir=self.settings.prompts_dir,
+            company=self.company,
+            ticker=self.ticker,
+            target_return_pct=self.target_return_pct,
+            margin_of_safety_pct=self.margin_of_safety_pct,
+            company_overrides=self.company_overrides,
+        )
+
+        # Strictly enforce that forbidden files are NEVER attached
+        input_sections: list[str] = []
+        for fname in self.spec.input_files:
+            assert fname not in self.spec.forbidden_files, f"Isolation violation: {fname}"
+            fpath = self.run_dir / fname
+            if not fpath.exists():
+                raise FileNotFoundError(
+                    f"Missing required input file '{fname}' for stage {self.stage_id}."
+                )
+            content = fpath.read_text(encoding="utf-8")
+            input_sections.append(f"===== INPUT FILE: {fname} =====\n{content}\n===== END OF {fname} =====")
+
+        user_parts = [stage_prompt]
+        if extra_audit_banner:
+            user_parts.append("\n\n" + extra_audit_banner)
+        if input_sections:
+            user_parts.append("\n\n以下是本阶段允许读取的全部输入文件：\n\n" + "\n\n".join(input_sections))
+
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        user_parts.append(f"\n\n[系统元数据] 当前 UTC 日期：{today_str}；分析对象：{self.company}（{self.ticker}）。")
+
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT_BASE},
+            {"role": "user", "content": "\n".join(user_parts)},
+        ]
+
+    async def run(self) -> StageExecutionResult:
+        if not self.settings.llm_api_key:
+            raise ValueError("未配置 LLM_API_KEY。请在右上角「设置」中填入 API Key 或在 .env 中配置。")
+
+        model = self.settings.model_for_stage(self.stage_id)
+        toolkit = StageToolkit(
+            stage_id=self.stage_id,
+            ticker=self.ticker,
+            run_dir=self.run_dir,
+            settings=self.settings,
+        )
+
+        audit_banner = ""
+        if self.stage_id == "4":
+            audit: PreStage4AuditResult = run_pre_stage4_audit(self.run_dir)
+            if not audit.passed:
+                raise RuntimeError(
+                    "阶段 4 前置 Python 审计未通过（确定性拦截，未消耗 LLM）："
+                    + "；".join(audit.hard_errors)
+                )
+            audit_banner = audit.prompt_banner
+            toolkit.pre_stage4_audit_passed = True
+
+        messages = self.build_initial_messages(extra_audit_banner=audit_banner)
+        tools = toolkit.openai_tools()
+
+        client = AsyncOpenAI(
+            api_key=self.settings.llm_api_key,
+            base_url=self.settings.llm_base_url,
+            timeout=600.0,
+            max_retries=3,
+        )
+
+        log_dir = self.run_dir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        transcript_path = log_dir / f"stage_{self.stage_id}.jsonl"
+        transcript_path.write_text("", encoding="utf-8")
+
+        def _append_log(record: dict[str, Any]) -> None:
+            with transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        _append_log({"event": "session_start", "stage": self.stage_id, "model": model, "inputs": list(self.spec.input_files)})
+
+        await self._emit(
+            "stage_start",
+            model=model,
+            inputs=list(self.spec.input_files),
+            outputs=list(self.spec.output_files),
+        )
+
+        result = StageExecutionResult(stage_id=self.stage_id, model=model)
+        required_md_outputs = [f for f in self.spec.output_files if f != "03_model.py"]
+
+        for turn in range(1, self.max_turns + 1):
+            result.turns = turn
+            await self._emit("llm_turn", turn=turn, model=model)
+
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.1,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }
+            if tools:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
+
+            msg_content, msg_tool_calls, usage_tuple = await self._call_completion_with_retry(
+                client, kwargs
+            )
+            p_tok, c_tok, t_tok = usage_tuple
+            result.prompt_tokens += p_tok
+            result.completion_tokens += c_tok
+            result.total_tokens += t_tok
+
+            assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg_content}
+            if msg_tool_calls:
+                assistant_entry["tool_calls"] = msg_tool_calls
+            messages.append(assistant_entry)
+            _append_log({"turn": turn, "assistant": assistant_entry})
+
+            if msg_content:
+                result.final_message = msg_content
+
+            if msg_tool_calls:
+                for tc in msg_tool_calls:
+                    fn_name = tc["function"]["name"]
+                    try:
+                        fn_args = json.loads(tc["function"]["arguments"] or "{}")
+                    except json.JSONDecodeError:
+                        fn_args = {}
+
+                    preview_args = {
+                        k: (v[:160] + "..." if isinstance(v, str) and len(v) > 160 else v)
+                        for k, v in fn_args.items()
+                    }
+                    await self._emit("tool_call", turn=turn, tool=fn_name, args=preview_args)
+
+                    tool_output = await toolkit.execute(fn_name, fn_args)
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": tool_output,
+                        }
+                    )
+                    _append_log(
+                        {
+                            "turn": turn,
+                            "tool": fn_name,
+                            "args": preview_args,
+                            "output_preview": tool_output[:1000],
+                        }
+                    )
+                    await self._emit(
+                        "tool_result",
+                        turn=turn,
+                        tool=fn_name,
+                        output_preview=tool_output[:400],
+                    )
+                continue
+
+            # No tool calls in this turn — check whether all required outputs were written!
+            missing = [f for f in required_md_outputs if f not in toolkit.written_artifacts]
+            if not missing and (not self.spec.requires_python_exec or toolkit.python_executed_ok):
+                break
+
+            # Fallback for single-output non-code stages if model replied with full artifact directly
+            if (
+                len(required_md_outputs) == 1
+                and not self.spec.requires_python_exec
+                and msg_content
+                and ("STATUS:" in msg_content[:200] or self.stage_id == "4")
+                and len(msg_content) > 300
+            ):
+                fname = required_md_outputs[0]
+                toolkit._write_artifact(fname, msg_content)
+                if fname in toolkit.written_artifacts:
+                    await self._emit("artifact_written", filename=fname, fallback=True)
+                    break
+
+            # Otherwise nudge the model to finish required tool actions
+            nudge_parts = []
+            if self.spec.requires_python_exec and not toolkit.python_executed_ok:
+                tool_needed = "write_and_run_model" if self.stage_id == "3" else "run_python_verification"
+                nudge_parts.append(f"你尚未成功运行 `{tool_needed}`（需要退出码为 0）。")
+            if missing:
+                nudge_parts.append(f"你尚未通过 `write_stage_artifact` 写入必需文件：{', '.join(missing)}。")
+            messages.append(
+                {
+                    "role": "user",
+                    "content": " ".join(nudge_parts) + " 请现在完成相应工具调用，不要只输出文字说明。",
+                }
+            )
+
+        result.written_files = list(toolkit.written_artifacts.keys())
+        result.warnings = list(toolkit.warnings)
+        result.python_executed_ok = toolkit.python_executed_ok
+
+        # Final validation check
+        missing_final = [f for f in required_md_outputs if not (self.run_dir / f).exists()]
+        if missing_final:
+            raise RuntimeError(
+                f"阶段 {self.stage_id} 结束但缺少必需输出文件：{', '.join(missing_final)}"
+            )
+        if self.stage_id == "3" and not (self.run_dir / "03_model.py").exists():
+            raise RuntimeError("阶段 3 结束但未生成 03_model.py。")
+
+        await self._emit(
+            "stage_complete",
+            written_files=result.written_files,
+            warnings=result.warnings,
+            tokens=result.total_tokens,
+        )
+        return result
+
+    async def _call_completion_with_retry(
+        self,
+        client: AsyncOpenAI,
+        kwargs: dict[str, Any],
+        max_attempts: int = 4,
+    ) -> tuple[str, list[dict[str, Any]], tuple[int, int, int]]:
+        """Stream chat completion to prevent CDN/proxy idle timeouts, with automatic retry."""
+        req_kwargs = dict(kwargs)
+        last_exc: Exception | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                resp = await client.chat.completions.create(**req_kwargs)
+                # Non-streaming response (e.g., unit test mocks or fallback)
+                if not hasattr(resp, "__aiter__"):
+                    msg = resp.choices[0].message
+                    tcs = [
+                        {
+                            "id": tc.id,
+                            "type": tc.type,
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments,
+                            },
+                        }
+                        for tc in (msg.tool_calls or [])
+                    ]
+                    u = resp.usage
+                    usage = (
+                        (u.prompt_tokens or 0, u.completion_tokens or 0, u.total_tokens or 0)
+                        if u
+                        else (0, 0, 0)
+                    )
+                    return (msg.content or ""), tcs, usage
+
+                content_parts: list[str] = []
+                tool_map: dict[int, dict[str, Any]] = {}
+                usage = (0, 0, 0)
+
+                async for chunk in resp:
+                    if getattr(chunk, "usage", None):
+                        u = chunk.usage
+                        usage = (
+                            u.prompt_tokens or 0,
+                            u.completion_tokens or 0,
+                            u.total_tokens or 0,
+                        )
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = choices[0].delta
+                    if getattr(delta, "content", None):
+                        content_parts.append(delta.content)
+                    if getattr(delta, "tool_calls", None):
+                        for tc_delta in delta.tool_calls:
+                            idx = tc_delta.index if tc_delta.index is not None else 0
+                            entry = tool_map.setdefault(
+                                idx,
+                                {
+                                    "id": "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if getattr(tc_delta, "id", None):
+                                entry["id"] = tc_delta.id
+                            if getattr(tc_delta, "type", None):
+                                entry["type"] = tc_delta.type
+                            fn = getattr(tc_delta, "function", None)
+                            if fn:
+                                if getattr(fn, "name", None):
+                                    entry["function"]["name"] += fn.name
+                                if getattr(fn, "arguments", None):
+                                    entry["function"]["arguments"] += fn.arguments
+
+                tool_calls = [tool_map[k] for k in sorted(tool_map.keys())]
+                return "".join(content_parts), tool_calls, usage
+
+            except Exception as exc:
+                last_exc = exc
+                err_lower = str(exc).lower()
+                # Strip unsupported optional params immediately without burning retries
+                if "stream_options" in err_lower and "stream_options" in req_kwargs:
+                    req_kwargs.pop("stream_options", None)
+                    continue
+                if "temperature" in err_lower and "temperature" in req_kwargs:
+                    req_kwargs.pop("temperature", None)
+                    continue
+
+                is_transient = isinstance(
+                    exc, (APIConnectionError, APITimeoutError, InternalServerError)
+                ) or any(
+                    k in err_lower
+                    for k in ("connection", "timeout", "remoteprotocol", "incomplete chunked", "reset by peer", "502", "503", "504")
+                )
+                if is_transient and attempt < max_attempts:
+                    wait_s = 3 * attempt
+                    await self._emit(
+                        "warning",
+                        message=f"网络波动（{type(exc).__name__}: {exc}），{wait_s}s 后进行第 {attempt + 1}/{max_attempts} 次重试...",
+                    )
+                    await asyncio.sleep(wait_s)
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc

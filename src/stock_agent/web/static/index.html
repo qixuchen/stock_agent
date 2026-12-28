@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stock Agent — 6阶段隔离基本面估值工作台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">SA</div>
+        <div>
+          <div class="brand-title">Stock Agent</div>
+          <div class="brand-sub">6阶段盲测隔离估值系统</div>
+        </div>
+      </div>
+
+      <button id="btn-new-run" class="btn btn-primary btn-block">+ 新建估值分析</button>
+
+      <div class="sidebar-section-title">分析任务列表</div>
+      <div id="runs-list" class="runs-list">
+        <div class="empty-hint">暂无分析任务</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-open-settings" class="btn btn-ghost btn-block settings-trigger">
+          <span id="llm-status-dot" class="dot dot-warn"></span>
+          <span>模型与接口设置</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-area">
+      <!-- Welcome / Empty State -->
+      <div id="empty-state" class="empty-state">
+        <div class="empty-card">
+          <h1>基本面股票估值 Agent 工作台</h1>
+          <p>严格按照 6 阶段独立会话与信息隔离机制运行：先完成法定文件提取、复算核验与盲测参数推导，再引入当前股价进行 Python 估值建模与报告撰写。</p>
+          <div class="flow-overview">
+            <div class="flow-pill">1A 核心数据</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill">1B 历史与市场</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill">1C 核验合并</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill pill-cp">检查点 1</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill">2 参数推导</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill pill-cp">检查点 2</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill">3 估值计算</div>
+            <span class="arrow">→</span>
+            <div class="flow-pill">4 最终报告</div>
+          </div>
+          <div class="empty-actions">
+            <button id="btn-empty-new" class="btn btn-primary">开始新的估值分析</button>
+            <button id="btn-empty-settings" class="btn btn-secondary">配置 OpenAI 兼容接口</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Run Workspace -->
+      <div id="workspace" class="workspace hidden">
+        <!-- Top Header -->
+        <header class="ws-header">
+          <div class="ws-title-group">
+            <h2 id="ws-title">—</h2>
+            <span id="ws-run-id" class="mono muted"></span>
+            <span id="ws-pipeline-badge" class="badge">idle</span>
+          </div>
+          <div class="ws-actions">
+            <button id="btn-primary-action" class="btn btn-primary">运行 1A → 1C（至检查点 1）</button>
+            <button id="btn-cancel-run" class="btn btn-danger hidden">停止运行</button>
+            <button id="btn-refresh" class="btn btn-ghost" title="刷新状态">刷新</button>
+          </div>
+        </header>
+
+        <!-- Error / Blocked Alert -->
+        <div id="global-alert" class="alert-bar hidden"></div>
+
+        <!-- 6-Stage Pipeline Stepper -->
+        <section id="pipeline-stepper" class="stepper"></section>
+
+        <!-- Checkpoint 1 Banner -->
+        <section id="cp1-banner" class="checkpoint-banner hidden">
+          <div class="cp-head">
+            <div>
+              <span class="cp-tag">人工检查点 1（1C 之后）</span>
+              <strong>请核对估值路线、正常化利润、净负债与股数</strong>
+              <p class="cp-desc">这些底层数据一旦有误，后续算得再精确也没有意义。点击下方按钮可直接在线修改 <code>01_data.md</code>，确认后启动阶段 2（严格隔离 <code>01_market.md</code>）。</p>
+            </div>
+            <div class="cp-actions">
+              <button id="btn-cp1-edit" class="btn btn-secondary">编辑 01_data.md</button>
+              <button id="btn-cp1-proceed" class="btn btn-primary">确认无误，运行阶段 2</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Checkpoint 2 Banner -->
+        <section id="cp2-banner" class="checkpoint-banner cp2 hidden">
+          <div class="cp-head">
+            <div>
+              <span class="cp-tag">人工检查点 2（阶段 2 之后）</span>
+              <strong>请核对增长率、再投资率、折现率与期末倍数，并设定阶段 3 参数</strong>
+              <p class="cp-desc">这些假设对内在价值影响最大，如需调整请在运行阶段 3 之前修改 <code>02_assumptions.md</code>，并按需填写目标收益率、安全边际与“本次公司参数”。</p>
+            </div>
+            <div class="cp-actions">
+              <button id="btn-cp2-edit" class="btn btn-secondary">编辑 02_assumptions.md</button>
+              <button id="btn-cp2-proceed" class="btn btn-primary">保存配置并运行阶段 3 & 4</button>
+            </div>
+          </div>
+          <div class="stage3-config-box">
+            <div class="s3-row">
+              <label class="field inline-field">
+                <span>目标收益率 (%)</span>
+                <input id="s3-target-return" type="number" step="0.5" min="1" max="50" value="10" />
+              </label>
+              <label class="field inline-field">
+                <span>安全边际 (%)</span>
+                <input id="s3-margin-safety" type="number" step="1" min="0" max="80" value="30" />
+              </label>
+              <div class="s3-row-btns">
+                <button id="btn-fill-mcd-override" class="btn btn-ghost btn-sm" type="button">填入 MCD 示例参数</button>
+                <button id="btn-save-s3-cfg" class="btn btn-secondary btn-sm" type="button">仅保存阶段 3 配置</button>
+              </div>
+            </div>
+            <label class="field">
+              <span>本次公司参数（可选，优先生效；留空则完全按 01_data.md / 01_market.md 自动提取）</span>
+              <textarea id="s3-overrides" rows="4" placeholder="- 例如：预测起点 2026-09-30，估值日 ...&#10;- 融资租赁：基准不扣除；另列扣除 ..."></textarea>
+            </label>
+          </div>
+        </section>
+
+        <!-- Split Workspace: Artifact Viewer/Editor + Live Execution Log -->
+        <div class="ws-body">
+          <!-- Left: Artifacts -->
+          <section class="artifact-pane">
+            <div id="artifact-tabs" class="artifact-tabs"></div>
+
+            <div class="artifact-toolbar">
+              <div class="toolbar-left">
+                <span id="current-artifact-name" class="mono strong">01a_core.md</span>
+                <span id="current-artifact-status" class="badge badge-muted">未生成</span>
+                <span id="current-artifact-isolation" class="badge badge-lock hidden" title="1C 与 阶段 2 严禁读取此文件，防止当前股价影响盲测假设">🔒 1C/阶段2严格隔离</span>
+                <span id="unsaved-indicator" class="unsaved-tag hidden">● 未保存</span>
+              </div>
+              <div class="toolbar-right">
+                <div class="segmented">
+                  <button id="btn-mode-preview" class="seg-btn active" type="button">预览</button>
+                  <button id="btn-mode-edit" class="seg-btn" type="button">编辑</button>
+                </div>
+                <button id="btn-save-artifact" class="btn btn-primary btn-sm hidden" type="button">保存</button>
+                <button id="btn-run-model" class="btn btn-accent btn-sm hidden" type="button">▶ 运行 03_model.py</button>
+                <button id="btn-rerun-stage" class="btn btn-secondary btn-sm" type="button">重跑此阶段</button>
+                <button id="btn-download-artifact" class="btn btn-ghost btn-sm" type="button">下载</button>
+              </div>
+            </div>
+
+            <div class="artifact-content-wrap">
+              <div id="artifact-preview" class="markdown-body"></div>
+              <textarea id="artifact-editor" class="code-editor hidden" spellcheck="false"></textarea>
+            </div>
+
+            <!-- Model Execution Output Drawer (shown for 03_model.py or when stdout exists) -->
+            <div id="model-output-panel" class="model-output hidden">
+              <div class="model-output-head">
+                <span>03_model.py 最近一次运行输出</span>
+                <button id="btn-close-model-output" class="btn btn-ghost btn-xs" type="button">收起</button>
+              </div>
+              <pre id="model-output-pre"></pre>
+            </div>
+          </section>
+
+          <!-- Right: Live Event Console & Isolation Info -->
+          <aside class="log-pane">
+            <div class="log-head">
+              <span>实时执行日志</span>
+              <button id="btn-clear-logs" class="btn btn-ghost btn-xs" type="button">清屏</button>
+            </div>
+            <div id="log-stream" class="log-stream">
+              <div class="log-empty">选择阶段运行后，这里会实时显示工具调用（SEC EDGAR / FRED / yfinance / Python 复算与建模）和模型进度。</div>
+            </div>
+            <div class="isolation-card">
+              <div class="iso-title">🔒 信息隔离规则</div>
+              <ul>
+                <li><strong>1A</strong>：仅查法定文件，不查股价与同业</li>
+                <li><strong>1B</strong>：历史/利率写 <code>01b_history.md</code>，股价写 <code>01_market.md</code></li>
+                <li><strong>1C / 2</strong>：物理隔离 <code>01_market.md</code>，禁用行情工具</li>
+                <li><strong>3</strong>：强制运行 <code>03_model.py</code> 后才允许写估值表</li>
+                <li><strong>4</strong>：零检索零重算，仅基于 4 份产物汇总报告</li>
+              </ul>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: New Run -->
+  <div id="modal-new-run" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>新建估值分析任务</h3>
+        <button class="modal-close" data-close="modal-new-run">&times;</button>
+      </div>
+      <form id="form-new-run" class="modal-body">
+        <div class="quick-fill-row">
+          <span class="muted">快速示例：</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-mcd">McDonald's (MCD)</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-aapl">Apple (AAPL)</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-msft">Microsoft (MSFT)</button>
+        </div>
+        <label class="field">
+          <span>公司名称</span>
+          <input id="new-company" type="text" required placeholder="例如：麦当劳 / McDonald's" />
+        </label>
+        <label class="field">
+          <span>美股代码 (Ticker)</span>
+          <input id="new-ticker" type="text" required placeholder="例如：MCD" />
+        </label>
+        <div class="field-grid-2">
+          <label class="field">
+            <span>阶段 3 目标收益率 (%)</span>
+            <input id="new-target-return" type="number" step="0.5" value="10" />
+          </label>
+          <label class="field">
+            <span>阶段 3 安全边际 (%)</span>
+            <input id="new-margin-safety" type="number" step="1" value="30" />
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-new-run">取消</button>
+          <button type="submit" class="btn btn-primary">创建任务</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Settings -->
+  <div id="modal-settings" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3>模型与接口设置（OpenAI 兼容接口）</h3>
+        <button class="modal-close" data-close="modal-settings">&times;</button>
+      </div>
+      <form id="form-settings" class="modal-body">
+        <div class="quick-fill-row">
+          <span class="muted">Base URL 预设：</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-preset-url="https://api.openai.com/v1" data-preset-model="gpt-4.1">OpenAI</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-preset-url="https://openrouter.ai/api/v1" data-preset-model="anthropic/claude-sonnet-4">OpenRouter</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-preset-url="https://api.deepseek.com/v1" data-preset-model="deepseek-chat">DeepSeek</button>
+        </div>
+
+        <label class="field">
+          <span>API Base URL</span>
+          <input id="set-base-url" type="url" required placeholder="https://api.openai.com/v1" />
+        </label>
+        <label class="field">
+          <span>API Key（留空或保持 *** 表示不修改已保存的 Key）</span>
+          <input id="set-api-key" type="password" placeholder="sk-..." autocomplete="off" />
+        </label>
+        <div class="field-grid-2">
+          <label class="field">
+            <span>默认模型 (LLM_MODEL)</span>
+            <input id="set-model" type="text" required placeholder="gpt-4.1" />
+          </label>
+          <label class="field">
+            <span>SEC EDGAR User-Agent（SEC 强制要求含联系方式）</span>
+            <input id="set-sec-ua" type="text" placeholder="StockAgentResearch/0.1 you@example.com" />
+          </label>
+        </div>
+
+        <details class="advanced-box">
+          <summary>高级设置：分阶段指定模型 & 联网搜索 Key（可选）</summary>
+          <div class="field-grid-3" style="margin-top:10px;">
+            <label class="field"><span>阶段 1A 模型</span><input id="set-m-1a" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 1B 模型</span><input id="set-m-1b" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 1C 模型</span><input id="set-m-1c" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 2 模型</span><input id="set-m-2" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 3 模型</span><input id="set-m-3" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 4 模型</span><input id="set-m-4" type="text" placeholder="默认" /></label>
+          </div>
+          <label class="field" style="margin-top:8px;">
+            <span>Tavily Search API Key（可选，不填则自动使用 SEC 全文检索 + DuckDuckGo）</span>
+            <input id="set-tavily-key" type="password" placeholder="tvly-..." autocomplete="off" />
+          </label>
+        </details>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-close="modal-settings">取消</button>
+          <button type="submit" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
