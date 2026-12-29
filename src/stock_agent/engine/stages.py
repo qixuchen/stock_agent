@@ -86,8 +86,27 @@ STAGES: dict[str, StageSpec] = {
         ),
         requires_python_exec=True,
         blind_to_market=True,
-        checkpoint_after="checkpoint_1",
         description="重新查验法定文件并运行 Python 复算核验，合并为 01_data.md（严格隔离 01_market.md）。",
+    ),
+    "1d": StageSpec(
+        id="1d",
+        label="1D",
+        title="质检审计",
+        prompt_file="1d_audit.md",
+        input_files=("01a_core.md", "01b_history.md", "01_data.md"),
+        output_files=("01d_audit.md",),
+        forbidden_files=("01_market.md",),
+        allowed_tools=(
+            "sec_list_filings",
+            "sec_list_filing_documents",
+            "sec_search_filing",
+            "sec_read_filing_excerpt",
+            "sec_fulltext_search",
+            "write_stage_artifact",
+        ),
+        blind_to_market=True,
+        checkpoint_after="checkpoint_1",
+        description="独立核查阶段 1 法定文件覆盖与遗漏，输出 01d_audit.md；发现可补全遗漏时最多自动打回 1 轮补充（严禁接触 01_market.md）。",
     ),
     "2": StageSpec(
         id="2",
@@ -140,13 +159,14 @@ STAGES: dict[str, StageSpec] = {
     ),
 }
 
-STAGE_ORDER: tuple[str, ...] = ("1a", "1b", "1c", "2", "3", "4")
+STAGE_ORDER: tuple[str, ...] = ("1a", "1b", "1c", "1d", "2", "3", "4")
 
 ALL_ARTIFACTS: tuple[str, ...] = (
     "01a_core.md",
     "01b_history.md",
     "01_market.md",
     "01_data.md",
+    "01d_audit.md",
     "02_assumptions.md",
     "03_model.py",
     "03_valuation.md",
@@ -155,7 +175,7 @@ ALL_ARTIFACTS: tuple[str, ...] = (
 
 # Artifacts that MUST NEVER contain target company's current stock price / market cap / current multiples
 BLIND_ARTIFACTS: frozenset[str] = frozenset(
-    {"01a_core.md", "01b_history.md", "01_data.md", "02_assumptions.md"}
+    {"01a_core.md", "01b_history.md", "01_data.md", "01d_audit.md", "02_assumptions.md"}
 )
 
 MCD_OVERRIDE_EXAMPLE = """- 预测起点 2026-09-30，估值日 2026-12-24，s = 85/365 = 0.2329

@@ -47,6 +47,8 @@
             <span class="arrow">→</span>
             <div class="flow-pill">1C 核验合并</div>
             <span class="arrow">→</span>
+            <div class="flow-pill">1D 质检审计</div>
+            <span class="arrow">→</span>
             <div class="flow-pill pill-cp">检查点 1</div>
             <span class="arrow">→</span>
             <div class="flow-pill">2 参数推导</div>
@@ -74,7 +76,7 @@
             <span id="ws-pipeline-badge" class="badge">idle</span>
           </div>
           <div class="ws-actions">
-            <button id="btn-primary-action" class="btn btn-primary">运行 1A → 1C（至检查点 1）</button>
+            <button id="btn-primary-action" class="btn btn-primary">运行 1A → 1D（至检查点 1）</button>
             <button id="btn-cancel-run" class="btn btn-danger hidden">停止运行</button>
             <button id="btn-refresh" class="btn btn-ghost" title="刷新状态">刷新</button>
           </div>
@@ -90,7 +92,7 @@
         <section id="cp1-banner" class="checkpoint-banner hidden">
           <div class="cp-head">
             <div>
-              <span class="cp-tag">人工检查点 1（1C 之后）</span>
+              <span class="cp-tag">人工检查点 1（1D 质检之后）</span>
               <strong>请核对估值路线、正常化利润、净负债与股数</strong>
               <p class="cp-desc">这些底层数据一旦有误，后续算得再精确也没有意义。点击下方按钮可直接在线修改 <code>01_data.md</code>，确认后启动阶段 2（严格隔离 <code>01_market.md</code>）。</p>
             </div>
@@ -190,7 +192,7 @@
               <ul>
                 <li><strong>1A</strong>：仅查法定文件，不查股价与同业</li>
                 <li><strong>1B</strong>：历史/利率写 <code>01b_history.md</code>，股价写 <code>01_market.md</code></li>
-                <li><strong>1C / 2</strong>：物理隔离 <code>01_market.md</code>，禁用行情工具</li>
+                <li><strong>1C / 1D / 2</strong>：物理隔离 <code>01_market.md</code>，禁用行情工具（1D 发现漏抓最多自动打回 1 轮）</li>
                 <li><strong>3</strong>：强制运行 <code>03_model.py</code> 后才允许写估值表</li>
                 <li><strong>4</strong>：零检索零重算，仅基于 4 份产物汇总报告</li>
               </ul>
@@ -281,6 +283,7 @@
             <label class="field"><span>阶段 1A 模型</span><input id="set-m-1a" type="text" placeholder="默认" /></label>
             <label class="field"><span>阶段 1B 模型</span><input id="set-m-1b" type="text" placeholder="默认" /></label>
             <label class="field"><span>阶段 1C 模型</span><input id="set-m-1c" type="text" placeholder="默认" /></label>
+            <label class="field"><span>阶段 1D 模型</span><input id="set-m-1d" type="text" placeholder="默认" /></label>
             <label class="field"><span>阶段 2 模型</span><input id="set-m-2" type="text" placeholder="默认" /></label>
             <label class="field"><span>阶段 3 模型</span><input id="set-m-3" type="text" placeholder="默认" /></label>
             <label class="field"><span>阶段 4 模型</span><input id="set-m-4" type="text" placeholder="默认" /></label>

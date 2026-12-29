@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import statistics
 from datetime import datetime, timezone
 from typing import Any
 
@@ -47,6 +48,14 @@ def _get_market_snapshot_sync(ticker: str, since_date: str | None = None) -> dic
             if since_date and d_str > since_date:
                 divs_since_bs.append(entry)
 
+    dividend_hint = None
+    if divs_since_bs:
+        dividend_hint = (
+            "Post-balance-sheet ex-dividend(s) detected. You MUST verify the actual payment date "
+            "using sec_fulltext_search(query='payable', forms=['8-K','10-Q']) or sec_list_filings(forms=['8-K','10-Q']) "
+            "covering the 4 months before the ex-dividend date (dividend declarations are often filed in standalone Item 8.01 8-Ks)."
+        )
+
     return {
         "ticker": sym,
         "retrieved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -74,6 +83,7 @@ def _get_market_snapshot_sync(ticker: str, since_date: str | None = None) -> dic
         "fifty_two_week_low": _safe_float(info.get("fiftyTwoWeekLow")),
         "recent_dividends": recent_divs,
         "dividends_after_since_date": divs_since_bs if since_date else None,
+        "dividend_verification_hint": dividend_hint,
         "since_date": since_date,
     }
 
@@ -112,6 +122,88 @@ def _get_historical_year_end_prices_sync(
     }
 
 
+def _extract_peer_fcf(tk: Any, info: dict[str, Any]) -> tuple[float | None, str]:
+    """Extract peer Free Cash Flow with robust fallback to cashflow statements when info['freeCashflow'] is missing."""
+    fcf = _safe_float(info.get("freeCashflow"))
+    if fcf is not None:
+        return fcf, "info.freeCashflow"
+
+    # Try quarterly TTM cash flow statement first, then annual cash flow statement
+    for attr_name, is_quarterly in (("quarterly_cashflow", True), ("cashflow", False)):
+        try:
+            cf_df = getattr(tk, attr_name, None)
+            if cf_df is None or cf_df.empty:
+                continue
+            cols = list(cf_df.columns[:4]) if is_quarterly else list(cf_df.columns[:1])
+            if is_quarterly and len(cols) < 4:
+                continue
+
+            def _row_sum(names: tuple[str, ...]) -> float | None:
+                for idx_name in cf_df.index:
+                    low = str(idx_name).strip().lower()
+                    if low in names:
+                        vals = [_safe_float(cf_df.loc[idx_name, c]) for c in cols]
+                        if all(v is not None for v in vals):
+                            return float(sum(vals))
+                return None
+
+            direct_fcf = _row_sum(("free cash flow", "freecashflow"))
+            if direct_fcf is not None:
+                return direct_fcf, f"{attr_name}.FreeCashFlow"
+
+            ocf = _row_sum(("operating cash flow", "cash flow from continuing operating activities", "total cash from operating activities"))
+            capex = _row_sum(("capital expenditure", "capital expenditures", "purchase of ppe"))
+            if ocf is not None and capex is not None:
+                # yfinance reports capex as negative cash outflow; subtract abs(capex) safely
+                return ocf - abs(capex), f"{attr_name}.OCF-CapEx"
+        except Exception:
+            continue
+
+    return None, "missing"
+
+
+def compute_peer_medians(peers: list[dict[str, Any]], min_reliable_samples: int = 3) -> dict[str, dict[str, Any]]:
+    """Compute peer medians with sample-size reliability flags so 1-2 sample outliers aren't treated as valid medians."""
+    metrics = (
+        "trailing_pe",
+        "forward_pe",
+        "p_fcf",
+        "price_to_book",
+        "ev_to_revenue",
+        "ev_to_ebitda",
+        "ev_to_ebit",
+        "operating_margin",
+        "beta",
+    )
+    total = sum(1 for p in peers if "error" not in p)
+    summary: dict[str, dict[str, Any]] = {}
+    for m in metrics:
+        vals = [
+            float(p[m])
+            for p in peers
+            if "error" not in p and p.get(m) is not None and isinstance(p.get(m), (int, float))
+        ]
+        # Exclude nonsensical negative multiples for valuation ratios
+        if m in ("trailing_pe", "forward_pe", "p_fcf", "price_to_book", "ev_to_revenue", "ev_to_ebitda", "ev_to_ebit"):
+            vals = [v for v in vals if v > 0]
+        count = len(vals)
+        med = round(float(statistics.median(vals)), 3) if count > 0 else None
+        reliable = count >= min_reliable_samples
+        entry: dict[str, Any] = {
+            "median": med,
+            "valid_count": count,
+            "total_peers": total,
+            "reliable": reliable,
+        }
+        if count > 0 and not reliable:
+            entry["warning"] = (
+                f"Only {count}/{total} peers have valid {m} (<{min_reliable_samples}); "
+                "do NOT use as a reliable relative valuation benchmark (mark N/A or low-sample warning)."
+            )
+        summary[m] = entry
+    return summary
+
+
 def _get_peer_metrics_sync(tickers: list[str]) -> dict[str, Any]:
     as_of = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     peers: list[dict[str, Any]] = []
@@ -122,10 +214,9 @@ def _get_peer_metrics_sync(tickers: list[str]) -> dict[str, Any]:
         try:
             tk = yf.Ticker(sym)
             info = tk.info or {}
-            fcf = _safe_float(info.get("freeCashflow"))
+            fcf, fcf_src = _extract_peer_fcf(tk, info)
             mcap = _safe_float(info.get("marketCap"))
             ev = _safe_float(info.get("enterpriseValue"))
-            ebitda = _safe_float(info.get("ebitda"))
             rev = _safe_float(info.get("totalRevenue"))
             op_margin = _safe_float(info.get("operatingMargins"))
             p_fcf = round(mcap / fcf, 2) if (mcap and fcf and fcf > 0) else None
@@ -140,6 +231,7 @@ def _get_peer_metrics_sync(tickers: list[str]) -> dict[str, Any]:
                     "trailing_pe": _safe_float(info.get("trailingPE")),
                     "forward_pe": _safe_float(info.get("forwardPE")),
                     "p_fcf": p_fcf,
+                    "p_fcf_source": fcf_src,
                     "price_to_book": _safe_float(info.get("priceToBook")),
                     "ev_to_revenue": _safe_float(info.get("enterpriseToRevenue")),
                     "ev_to_ebitda": _safe_float(info.get("enterpriseToEbitda")),
@@ -162,6 +254,7 @@ def _get_peer_metrics_sync(tickers: list[str]) -> dict[str, Any]:
         "as_of_date": as_of,
         "source": "Yahoo Finance (yfinance)",
         "peers": peers,
+        "summary_medians": compute_peer_medians(peers),
     }
 
 

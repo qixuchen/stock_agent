@@ -64,7 +64,7 @@ def test_stage3_prompt_without_overrides_omits_override_header() -> None:
 
 def test_tool_isolation_per_stage() -> None:
     market_tools = {"market_get_snapshot", "market_get_historical_prices", "market_get_peers"}
-    for blind_stage in ("1a", "1c", "2"):
+    for blind_stage in ("1a", "1c", "1d", "2"):
         allowed = set(STAGES[blind_stage].allowed_tools)
         assert allowed.isdisjoint(market_tools), f"{blind_stage} must not have market tools"
         assert "01_market.md" in STAGES[blind_stage].forbidden_files
@@ -84,7 +84,7 @@ def test_context_isolation_for_1c_and_stage2(tmp_path: Path) -> None:
         "STATUS: OK\n当前股价：$999.99 CANARY_MARKET_SECRET", encoding="utf-8"
     )
 
-    for stage_id in ("1c", "2"):
+    for stage_id in ("1c", "1d", "2"):
         session = IsolatedStageSession(
             stage_id=stage_id,
             company="McDonald's",

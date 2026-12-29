@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     llm_model_stage_1a: str = Field(default="", alias="LLM_MODEL_STAGE_1A")
     llm_model_stage_1b: str = Field(default="", alias="LLM_MODEL_STAGE_1B")
     llm_model_stage_1c: str = Field(default="", alias="LLM_MODEL_STAGE_1C")
+    llm_model_stage_1d: str = Field(default="", alias="LLM_MODEL_STAGE_1D")
     llm_model_stage_2: str = Field(default="", alias="LLM_MODEL_STAGE_2")
     llm_model_stage_3: str = Field(default="", alias="LLM_MODEL_STAGE_3")
     llm_model_stage_4: str = Field(default="", alias="LLM_MODEL_STAGE_4")
@@ -81,6 +82,7 @@ class Settings(BaseSettings):
             "1a": self.llm_model_stage_1a,
             "1b": self.llm_model_stage_1b,
             "1c": self.llm_model_stage_1c,
+            "1d": self.llm_model_stage_1d,
             "2": self.llm_model_stage_2,
             "3": self.llm_model_stage_3,
             "4": self.llm_model_stage_4,
@@ -108,6 +110,7 @@ class Settings(BaseSettings):
             "llm_model_stage_1a",
             "llm_model_stage_1b",
             "llm_model_stage_1c",
+            "llm_model_stage_1d",
             "llm_model_stage_2",
             "llm_model_stage_3",
             "llm_model_stage_4",
@@ -153,6 +156,7 @@ class Settings(BaseSettings):
             "llm_model_stage_1a": self.llm_model_stage_1a,
             "llm_model_stage_1b": self.llm_model_stage_1b,
             "llm_model_stage_1c": self.llm_model_stage_1c,
+            "llm_model_stage_1d": self.llm_model_stage_1d,
             "llm_model_stage_2": self.llm_model_stage_2,
             "llm_model_stage_3": self.llm_model_stage_3,
             "llm_model_stage_4": self.llm_model_stage_4,

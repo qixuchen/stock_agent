@@ -11,6 +11,7 @@ from typing import Any
 from stock_agent.config import Settings, load_settings
 from stock_agent.engine.llm_session import IsolatedStageSession
 from stock_agent.engine.run_store import RunStore
+from stock_agent.engine.stage1_audit import parse_stage1d_verdict
 from stock_agent.engine.stages import STAGES, parse_artifact_status
 
 
@@ -75,7 +76,14 @@ class PipelineOrchestrator:
                     f"上游文件 {fname} 状态为 BLOCKED（{reason or '见文件内容'}），已按规则中止阶段 {spec.label}。"
                 )
 
-    async def run_stage_sync(self, run_id: str, stage_id: str) -> dict[str, Any]:
+    async def run_stage_sync(
+        self,
+        run_id: str,
+        stage_id: str,
+        *,
+        rework_feedback: str = "",
+        rework_round: int = 0,
+    ) -> dict[str, Any]:
         """Run a single isolated stage and update persistent run state."""
         self.reload_settings()
         state = self.store.get_state(run_id)
@@ -110,6 +118,8 @@ class PipelineOrchestrator:
                 target_return_pct=float(s3_cfg.get("target_return_pct", 10.0)),
                 margin_of_safety_pct=float(s3_cfg.get("margin_of_safety_pct", 30.0)),
                 company_overrides=str(s3_cfg.get("company_overrides", "")),
+                rework_feedback=rework_feedback,
+                rework_round=rework_round,
                 on_event=_on_event,
             )
             exec_result = await session.run()
@@ -171,8 +181,21 @@ class PipelineOrchestrator:
             )
             raise
 
-    async def _run_sequence(self, run_id: str, stage_ids: list[str], end_status: str) -> None:
+    async def _run_sequence(
+        self,
+        run_id: str,
+        stage_ids: list[str],
+        end_status: str,
+        *,
+        allow_stage1_rework: bool = True,
+    ) -> None:
         try:
+            # Reset rework round counter when starting a fresh full Phase 1 sequence
+            if stage_ids and stage_ids[0] == "1a" and "1d" in stage_ids:
+                init_state = self.store.get_state(run_id)
+                init_state["stage1_rework_rounds"] = 0
+                self.store.save_state(run_id, init_state)
+
             for sid in stage_ids:
                 state = await self.run_stage_sync(run_id, sid)
                 if state["stages"][sid]["status"] == "blocked":
@@ -192,6 +215,79 @@ class PipelineOrchestrator:
                         },
                     )
                     return
+
+                # Stage 1D QA Audit: trigger at most 1 automatic targeted rework round if VERDICT: REWORK
+                if sid == "1d" and allow_stage1_rework:
+                    cur_state = self.store.get_state(run_id)
+                    rework_rounds = int(cur_state.get("stage1_rework_rounds", 0))
+                    audit_path = self.store.run_dir(run_id) / "01d_audit.md"
+                    if audit_path.exists() and rework_rounds < 1:
+                        audit_text = audit_path.read_text(encoding="utf-8", errors="replace")
+                        verdict = parse_stage1d_verdict(audit_text)
+                        if verdict.verdict == "REWORK" and verdict.targets:
+                            # Archive Round 1 audit report before rework overwrites 01d_audit.md
+                            logs_dir = self.store.run_dir(run_id) / "logs"
+                            logs_dir.mkdir(parents=True, exist_ok=True)
+                            (logs_dir / "01d_audit_round1.md").write_text(audit_text, encoding="utf-8")
+
+                            next_round = rework_rounds + 1
+                            cur_state["stage1_rework_rounds"] = next_round
+                            self.store.save_state(run_id, cur_state)
+
+                            rework_seq: list[str] = []
+                            if "1a" in verdict.targets:
+                                rework_seq.append("1a")
+                            if "1b" in verdict.targets:
+                                rework_seq.append("1b")
+                            # Always re-merge via 1c and run final 1d pass (rework_round=1 -> forced PASS)
+                            rework_seq.append("1c")
+                            rework_seq.append("1d")
+
+                            await self._broadcast(
+                                run_id,
+                                {
+                                    "type": "stage1_rework_triggered",
+                                    "stage": "1d",
+                                    "round": next_round,
+                                    "targets": verdict.targets,
+                                    "rework_sequence": rework_seq,
+                                    "timestamp": _now_iso(),
+                                },
+                            )
+
+                            for rsid in rework_seq:
+                                fb = verdict.instructions_by_stage.get(rsid, "")
+                                if not fb and rsid == "1c":
+                                    fb = (
+                                        "上游阶段已完成 1D 质检返工补充，请基于更新后的 01a_core.md 与 "
+                                        "01b_history.md 重新核验并完整合并生成 01_data.md。"
+                                    )
+                                elif not fb and rsid in verdict.targets:
+                                    fb = audit_text
+
+                                r_state = await self.run_stage_sync(
+                                    run_id,
+                                    rsid,
+                                    rework_feedback=fb if rsid != "1d" else "",
+                                    rework_round=next_round,
+                                )
+                                if r_state["stages"][rsid]["status"] == "blocked":
+                                    r_state["pipeline_status"] = "blocked"
+                                    r_state["error_message"] = (
+                                        f"阶段 {STAGES[rsid].label}（返工补充）返回 BLOCKED："
+                                        f"{r_state['stages'][rsid].get('artifact_reason') or '请查看产物并先解决阻塞项。'}"
+                                    )
+                                    self.store.save_state(run_id, r_state)
+                                    await self._broadcast(
+                                        run_id,
+                                        {
+                                            "type": "pipeline_paused",
+                                            "status": "blocked",
+                                            "reason": r_state["error_message"],
+                                            "timestamp": _now_iso(),
+                                        },
+                                    )
+                                    return
 
             state = self.store.get_state(run_id)
             state["pipeline_status"] = end_status
@@ -224,8 +320,10 @@ class PipelineOrchestrator:
         if self.is_running(run_id):
             raise RuntimeError("当前分析任务正在运行中，请等待完成或先取消。")
 
+        allow_rework = False
         if action == "phase_1":
-            seq, end_status = ["1a", "1b", "1c"], "awaiting_checkpoint_1"
+            seq, end_status = ["1a", "1b", "1c", "1d"], "awaiting_checkpoint_1"
+            allow_rework = True
         elif action == "phase_2":
             seq, end_status = ["2"], "awaiting_checkpoint_2"
         elif action == "phase_3":
@@ -234,15 +332,18 @@ class PipelineOrchestrator:
             if not stage_id or stage_id not in STAGES:
                 raise ValueError(f"无效的阶段 ID：{stage_id}")
             end_map = {
-                "1c": "awaiting_checkpoint_1",
+                "1d": "awaiting_checkpoint_1",
                 "2": "awaiting_checkpoint_2",
                 "4": "completed",
             }
             seq, end_status = [stage_id], end_map.get(stage_id, "idle")
+            allow_rework = False
         else:
             raise ValueError(f"未知的运行动作：{action}")
 
-        task = asyncio.create_task(self._run_sequence(run_id, seq, end_status))
+        task = asyncio.create_task(
+            self._run_sequence(run_id, seq, end_status, allow_stage1_rework=allow_rework)
+        )
         self._active_tasks[run_id] = task
         return {"run_id": run_id, "action": action, "stages": seq}
 

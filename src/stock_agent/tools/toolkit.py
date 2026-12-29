@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -18,6 +20,118 @@ from stock_agent.engine.stages import STAGES, detect_market_leak
 
 
 MAX_TOOL_OUTPUT_CHARS = 36000
+
+_ROUTE_PATTERNS = (
+    re.compile(r"估值路线\s*[：:]\s*([ABCD])\b"),
+    re.compile(r"路线\s*([ABCD])\s*[（(]?\s*(?:标准|金融|不动产|高增长)"),
+    re.compile(r"\b([ABCD])\s*[（(]?\s*(?:标准|金融|不动产|高增长)"),
+)
+
+_RETENTION_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("期末股本", ("期末股本", "期末流通股")),
+    ("回购金额", ("回购额", "回购金额", "股票回购", "股份回购")),
+    ("现金分红", ("现金分红", "股息支付", "分红总额", "支付分红")),
+    ("每股分红/DPS", ("每股分红", "DPS")),
+    ("年均净股本缩减率", ("净股本缩减", "净缩股", "股本缩减率")),
+)
+
+
+def _detect_assumptions_route(run_dir: Path) -> str | None:
+    """Detect the chosen valuation route (A/B/C/D) from 02_assumptions.md."""
+    fp = run_dir / "02_assumptions.md"
+    if not fp.exists():
+        return None
+    head = "\n".join(fp.read_text(encoding="utf-8", errors="replace").splitlines()[:15])
+    for pat in _ROUTE_PATTERNS:
+        m = pat.search(head)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _code_calls_any_function(code: str, func_names: set[str]) -> bool | None:
+    """Return True if valid Python code contains an executable Call to any name in func_names; None on SyntaxError."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in func_names:
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in func_names:
+                return True
+    return False
+
+
+def _check_1c_retention(run_dir: Path, merged_md: str) -> list[str]:
+    """Check whether Stage 1C dropped 1B shareholder-return columns or 1A segment breakdown tables."""
+    merged_table_lines = [ln for ln in merged_md.splitlines() if ln.lstrip().startswith("|")]
+    merged_table_text = "\n".join(merged_table_lines)
+    dropped: list[str] = []
+
+    hist_path = run_dir / "01b_history.md"
+    if hist_path.exists():
+        hist_md = hist_path.read_text(encoding="utf-8", errors="replace")
+        hist_table_lines = [ln for ln in hist_md.splitlines() if ln.lstrip().startswith("|")]
+        if hist_table_lines:
+            hist_table_text = "\n".join(hist_table_lines)
+            for label, aliases in _RETENTION_GROUPS:
+                present_in_1b = any(a in hist_table_text for a in aliases)
+                present_in_1c = any(a in merged_table_text for a in aliases)
+                if present_in_1b and not present_in_1c:
+                    dropped.append(label)
+
+    # Also ensure 1C does not collapse 1A's multi-year segment / disaggregated revenue tables
+    core_path = run_dir / "01a_core.md"
+    if core_path.exists():
+        core_md = core_path.read_text(encoding="utf-8", errors="replace")
+        core_table_lines = [ln for ln in core_md.splitlines() if ln.lstrip().startswith("|")]
+        if core_table_lines:
+            core_table_text = "\n".join(core_table_lines)
+            has_seg_1a = ("分部" in core_table_text) and (
+                ("营业利润率" in core_table_text) or ("收入占比" in core_table_text)
+            )
+            has_seg_1c = ("分部" in merged_table_text) and (
+                ("营业利润率" in merged_table_text) or ("收入占比" in merged_table_text)
+            )
+            if has_seg_1a and not has_seg_1c:
+                dropped.append("分部业绩表(收入占比/营业利润率)")
+
+            has_prod_1a = any(k in core_table_text for k in ("产品/服务", "细分收入", "产品线", "业务线"))
+            has_prod_1c = any(k in merged_table_text for k in ("产品/服务", "细分收入", "产品线", "业务线"))
+            if has_prod_1a and not has_prod_1c:
+                dropped.append("细分产品/服务收入表")
+
+    return dropped
+
+
+def _check_stage2_segment_rollup(run_dir: Path, assumptions_md: str) -> str | None:
+    """Require a bottom-up segment EBIT roll-up table in Stage 2 when 01_data.md is tagged 多元业务 with segments."""
+    data_path = run_dir / "01_data.md"
+    if not data_path.exists():
+        return None
+    data_md = data_path.read_text(encoding="utf-8", errors="replace")
+    if "多元业务" not in data_md:
+        return None
+    data_tables = "\n".join(ln for ln in data_md.splitlines() if ln.lstrip().startswith("|"))
+    has_seg_data = ("分部" in data_tables) and (
+        ("营业利润率" in data_tables) or ("收入占比" in data_tables)
+    )
+    if not has_seg_data:
+        return None
+
+    assump_tables = "\n".join(ln for ln in assumptions_md.splitlines() if ln.lstrip().startswith("|"))
+    has_rollup = ("分部" in assump_tables) and any(
+        kw in assump_tables for kw in ("第5年", "第 5 年", "CAGR", "预测收入", "预测EBIT", "预测营业利润", "汇总")
+    )
+    if not has_rollup:
+        return (
+            "REJECTED: 01_data.md 标有「多元业务」且包含多期分部业绩表，但 02_assumptions.md 缺少"
+            "「## B0. 分部增长与营业利润汇总」表格。请先按分部推导第 5 年收入与营业利润并汇总反算"
+            "基准前 5 年整体 EBIT 增速（战略亏损分部不按永续扩大亏损），再调用 write_stage_artifact 重新写入。"
+        )
+    return None
 
 
 def _truncate_json(payload: Any, max_chars: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -469,6 +583,25 @@ class StageToolkit:
                             ),
                         }
                     )
+
+                # Enforce calling stock_agent.engine.valuation_core for Route A (prevents hand-coded formula/unit bugs)
+                detected_route = _detect_assumptions_route(self.run_dir)
+                if detected_route == "A":
+                    calls_core = _code_calls_any_function(new_code, {"run_route_a"})
+                    if calls_core is False:
+                        return _truncate_json(
+                            {
+                                "exit_code": 1,
+                                "error": (
+                                    "POLICY_VIOLATION: Route A models MUST actually call "
+                                    "stock_agent.engine.valuation_core.run_route_a(...) (merely importing it "
+                                    "or hand-coding custom DCF/shareholder functions is prohibited to prevent "
+                                    "unit/sensitivity bugs). Rewrite 03_model.py using RouteAConfig, "
+                                    "ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, and format_route_a_markdown."
+                                ),
+                            }
+                        )
+
                 result_str = await self._run_python(
                     code=new_code,
                     save_as=model_path,
@@ -476,6 +609,20 @@ class StageToolkit:
                     forbid_market_access=False,
                     mark_model_ok=True,
                 )
+                # Ensure Route A run actually executed run_route_a and emitted 03_facts.json
+                if detected_route == "A":
+                    parsed_res = json.loads(result_str)
+                    if parsed_res.get("exit_code") == 0 and not (self.run_dir / "03_facts.json").exists():
+                        self.python_executed_ok = False
+                        return _truncate_json(
+                            {
+                                "exit_code": 1,
+                                "error": (
+                                    "POLICY_VIOLATION: 03_model.py exited 0 but did not emit 03_facts.json. "
+                                    "Ensure run_route_a(cfg) is actually executed in main()."
+                                ),
+                            }
+                        )
                 self.written_artifacts["03_model.py"] = new_code
                 return result_str
 
@@ -570,6 +717,34 @@ class StageToolkit:
                     )
                 }
             )
+
+        if self.stage_id == "1c" and clean_name == "01_data.md":
+            from stock_agent.engine.stages import parse_artifact_status
+
+            st_1c, _ = parse_artifact_status(content)
+            if st_1c != "BLOCKED":
+                dropped = _check_1c_retention(self.run_dir, content)
+                if dropped:
+                    return _truncate_json(
+                        {
+                            "error": (
+                                f"REJECTED: 01_data.md dropped shareholder-return table fields that ALREADY exist in "
+                                f"01b_history.md: {', '.join(dropped)}. Stage 1C MUST preserve all valid 1B columns "
+                                f"(期末股本、回购金额、现金分红、每股分红/DPS、年均净股本缩减率、ROIC等) inside Section 3 "
+                                f"tables instead of discarding them as non-core. Add the missing table columns/rows "
+                                f"and call write_stage_artifact again."
+                            )
+                        }
+                    )
+
+        if self.stage_id == "2" and clean_name == "02_assumptions.md":
+            from stock_agent.engine.stages import parse_artifact_status
+
+            st_2, _ = parse_artifact_status(content)
+            if st_2 != "BLOCKED":
+                seg_err = _check_stage2_segment_rollup(self.run_dir, content)
+                if seg_err:
+                    return _truncate_json({"error": seg_err})
 
         if self.stage_id == "4" and clean_name == "04_report.md" and self.pre_stage4_audit_passed:
             from stock_agent.engine.stages import parse_artifact_status

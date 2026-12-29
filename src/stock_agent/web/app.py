@@ -51,6 +51,7 @@ class UpdateSettingsRequest(BaseModel):
     llm_model_stage_1a: str | None = None
     llm_model_stage_1b: str | None = None
     llm_model_stage_1c: str | None = None
+    llm_model_stage_1d: str | None = None
     llm_model_stage_2: str | None = None
     llm_model_stage_3: str | None = None
     llm_model_stage_4: str | None = None

@@ -11,7 +11,8 @@
 
 # 规则
 - 必须编写并实际运行代码，调用 `write_and_run_model` 保存为完整可复现的 `03_model.py` 并运行。禁止心算或估填。
-  - **推荐做法（强烈优先）**：路线 A 直接在 `03_model.py` 中导入并调用内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`（路线 B/C/D 可复用 `valuation_core` 中的 `run_route_b_fcfe` / `run_route_c_affo` / `run_route_d_growth` / `linear_midyear_prices` / `solve_irr`），避免手写公式出错！
+  - **强制要求（系统自动校验）**：路线 A **必须**在 `03_model.py` 中导入并**实际调用**内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`，通过 `res = run_route_a(cfg)` 生成全部结果及 `03_facts.json`（只 import 不调用、或手写替代 DCF/股东回报函数将被系统直接拦截拒绝！）。若 `02_assumptions.md` 明确拆出了前/后 5 年非再投资增长率（提价/加盟驱动）或现金/短投收益率，请分别传入 `ScenarioParamsA` 的 `exog_growth1` / `exog_growth2` 与 `cash_interest_rate` 参数。
+  - 路线 B/C/D 优先复用 `valuation_core` 中的 `run_route_b_fcfe` / `run_route_c_affo` / `run_route_d_growth` / `linear_midyear_prices` / `solve_irr`。
   - **严禁覆盖销毁 `03_model.py`**：临时排查或单点复核请调用 `run_python_scratch`，不得用简短的校验片段覆盖已经跑通的完整 `03_model.py`。
   没有代码执行工具时，立即停止并只说明这一点。
 - 只执行 02_assumptions.md 指定的估值路线。
@@ -70,8 +71,9 @@ D 高增长：
 - 每股价值 = 持续经营价值 × (1 - 失败概率) + 失败回收价值 × 失败概率
 
 ## 2. 股东回报模型
-- A/D：净利润 = 营业利润 - 利息 + 其他经常性损益 - 税款
+- A/D：净利润 = 营业利润 - 利息 + 现金及短投利息收入 + 其他经常性损益 - 税款
   - 少数股东损益 - 优先股股息
+  - 其中**现金及短投利息收入** = 期初现金及有价证券余额 × `cash_interest_rate`（仅当 `02_assumptions.md` 对净现金/高现金企业明确设定收益率时非零，否则为 0；该项仅用于股东回报模型，不影响 DCF 端现金桥接）。
   - **严禁反推永久性“其他经常性损益”来凑平起点净利润**：仅当 01_data.md 明确披露经常性其他损益时才填非零值，否则为 0。
 - 利息 = 期初有息负债 × 当年债务利率；若 `存量债实际利率` 与 `再融资利率` 不同，按 5 年线性过渡（避免第 1 年利息跳变失真）。
 - A：当起点杠杆倍数（期初债务 ÷ 起点营业利润）与目标负债倍数相差超过 0.35x 时，分 5 年线性过渡至目标倍数（避免单年剧烈去杠杆悬崖）；净借款为其年度变化。
@@ -100,7 +102,7 @@ D 高增长：
 ## 3. 反向估值
 求解使估值日每股内在价值等于当前股价的 10 年增长率 g：
 A 营业利润；B 权益；C AFFO；D 营收。
-- 10 年使用同一 g；A 每年再投资率 = g ÷ 当年 ROIIC
+- 10 年使用同一 g；A 每年再投资率 = `(g - 非再投资增长率) ÷ 当年 ROIIC`（当无外生/非再投资增长时即 `g ÷ 当年 ROIIC`，下限为 0）
 - 其他基准参数及永续期参数不变
 - 无解时写明原因，不强行给数
 
@@ -109,7 +111,7 @@ A 营业利润；B 权益；C AFFO；D 营收。
   与长期优质公司债收益率比较。当前值用正常化税前利润。
   C 用 AFFO 并注明口径；当前亏损时，当前值标“无意义”
 - 相对估值：正常化每股指标 × 历史中位数及同业中位数倍数。
-  EV 类倍数须先完成股权桥接；缺失的倍数标 N/A
+  EV 类倍数须先完成股权桥接；缺失或 `01_data.md` 标注样本不足（<3 家）的同业倍数必须标 `N/A`，禁止用 1–2 家异常样本计算相对估值。
 
 ## 5. 敏感性（基准情景，每股价值）
 - 折现率 × 前 5 年增长率；折现率 × 永续增长率

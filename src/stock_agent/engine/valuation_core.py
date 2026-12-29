@@ -106,6 +106,9 @@ class ScenarioParamsA:
     minority_income: float = 0.0
     preferred_dividend: float = 0.0
     buyback_payout_ratio: float = 1.0  # Fraction of post-dividend surplus cash used for buybacks
+    exog_growth1: float = 0.0  # Years 1-5 non-reinvestment EBIT growth (e.g. pricing/franchisee growth)
+    exog_growth2: float = 0.0  # Years 6-10 non-reinvestment EBIT growth
+    cash_interest_rate: float = 0.0  # Annual yield on cash & marketable securities (shareholder model only; DCF bridges cash directly)
 
 
 @dataclass
@@ -167,8 +170,15 @@ def _compute_dcf_route_a(
     for k in range(1, 11):
         g = g1_u if k <= 5 else g2_u
         roi = p.roiic1 if k <= 5 else p.roiic2
+        g_exog = p.exog_growth1 if k <= 5 else p.exog_growth2
         if sync_reinv_with_growth and (not sync_y1_5_only or k <= 5):
-            ri = g / roi if roi > 0 else (p.ri1 if k <= 5 else p.ri2)
+            if roi > 0:
+                if g_exog > 0.0:
+                    ri = max(0.0, (g - g_exog) / roi)
+                else:
+                    ri = g / roi
+            else:
+                ri = p.ri1 if k <= 5 else p.ri2
         else:
             ri = p.ri1 if k <= 5 else p.ri2
         ebit *= 1.0 + g
@@ -241,6 +251,7 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
         ebit = cfg.ebit0
         debt = cfg.bridge.total_debt
         sh = cfg.shares0
+        cash_bal = max(0.0, cfg.bridge.cash_and_marketable)
         excess_cash = init_excess_cash
         rows = []
 
@@ -253,8 +264,9 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
             alpha_r = min(1.0, k / float(rate_years))
             debt_rate_k = r0 + (p.marginal_debt_rate - r0) * alpha_r
             interest = debt * debt_rate_k
+            interest_income = cash_bal * p.cash_interest_rate
 
-            pretax = ebit - interest + p.other_recurring_income
+            pretax = ebit - interest + interest_income + p.other_recurring_income
             tax = max(0.0, pretax * p.tax_rate)
             ni = pretax - tax - p.minority_income - p.preferred_dividend
 
@@ -278,11 +290,13 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
                 buyback_amt = residual * p.buyback_payout_ratio
                 cash_build = residual - buyback_amt
                 excess_cash += cash_build
+                cash_bal += cash_build
                 issue_amt = 0.0
             else:
                 shortfall = -residual
                 cash_draw = min(excess_cash, shortfall)
                 excess_cash -= cash_draw
+                cash_bal = max(0.0, cash_bal - cash_draw)
                 issue_amt = shortfall - cash_draw
                 buyback_amt = 0.0
 
@@ -306,6 +320,8 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
                     "k": k,
                     "ebit": ebit,
                     "interest": interest,
+                    "interest_income": interest_income,
+                    "cash_end": cash_bal,
                     "pretax": pretax,
                     "tax": tax,
                     "ni": ni,
@@ -589,7 +605,7 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
         "all_passed": all_passed,
     }
     # Automatically export canonical 03_facts.json when executing inside a run directory
-    if Path("state.json").exists():
+    if Path("state.json").exists() or Path("02_assumptions.md").exists():
         export_route_a_facts(result, Path("03_facts.json"))
     return result
 
@@ -621,6 +637,9 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
             "ke": _clean(p.ke),
             "g_term": _clean(p.g_term),
             "exit_pe": _clean(p.exit_pe),
+            "exog_growth1": _clean(p.exog_growth1),
+            "exog_growth2": _clean(p.exog_growth2),
+            "cash_interest_rate": _clean(p.cash_interest_rate),
         }
 
     base_sh = res["scenarios"][cfg.base_scenario_key]["sh"]

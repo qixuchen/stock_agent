@@ -213,16 +213,35 @@ async def test_full_six_stage_mcd_pipeline_with_mock_llm(tmp_path: Path) -> None
                 tool_count = sum(1 for m in msgs if m["role"] == "tool")
                 if tool_count == 0:
                     model_code = (
-                        "nopat0 = 9500.0\n"
-                        "wacc = 0.075\n"
-                        "g = 0.03\n"
-                        "ev = nopat0 * 0.85 * (1 + g) / (wacc - g)\n"
-                        "eq = ev - 38627.0\n"
-                        "per_share = eq / 711.8\n"
-                        "print(f'BASE_PER_SHARE={per_share:.2f}')\n"
+                        "from datetime import date\n"
+                        "from stock_agent.engine.valuation_core import (\n"
+                        "    BridgeItems, RouteAConfig, ScenarioParamsA, format_route_a_markdown, run_route_a\n"
+                        ")\n"
+                        "base = ScenarioParamsA(\n"
+                        "    name='基准', g1=0.05, g2=0.03, ri1=0.12, ri2=0.10, roiic1=0.25, roiic2=0.20, roiic_term=0.22,\n"
+                        "    tax_rate=0.22, payout_ratio=0.60, sbc_dilution_rate=0.002, existing_debt_rate=0.04,\n"
+                        "    marginal_debt_rate=0.055, target_debt_to_ebit=2.8, ke=0.08, wacc=0.074, g_term=0.025, exit_pe=22.0,\n"
+                        ")\n"
+                        "bear = ScenarioParamsA(**{**base.__dict__, 'name': '悲观', 'g1': 0.03, 'g2': 0.02, 'exit_pe': 18.0})\n"
+                        "bull = ScenarioParamsA(**{**base.__dict__, 'name': '乐观', 'g1': 0.07, 'g2': 0.04, 'exit_pe': 25.0})\n"
+                        "cfg = RouteAConfig(\n"
+                        "    company=\"McDonald's\", ticker='MCD', currency='USD',\n"
+                        "    start_date=date(2026, 9, 30), price_date=date(2026, 12, 24),\n"
+                        "    current_price=290.00, ebit0=13279.0, ni0=9178.0, pretax0=11423.0, shares0=711.8,\n"
+                        "    bridge=BridgeItems(cash_and_marketable=1193.0, total_debt=39820.0),\n"
+                        "    scenarios={'悲观': bear, '基准': base, '乐观': bull},\n"
+                        ")\n"
+                        "res = run_route_a(cfg)\n"
+                        "ps = res['scenarios']['基准']['dcf']['per_share']\n"
+                        "print(f'BASE_PER_SHARE={ps:.2f}')\n"
+                        "print(format_route_a_markdown(res))\n"
                     )
                     return _resp(tool_calls=[_tc("c1", "write_and_run_model", {"code": model_code})])
                 if tool_count == 1:
+                    # Echo the real calculated base per-share from stdout into 03_valuation.md so Pre-Stage-4 audit matches
+                    tool_out = json.loads([m["content"] for m in msgs if m["role"] == "tool"][-1])
+                    stdout_txt = tool_out.get("stdout", "")
+                    ps_val = stdout_txt.split("BASE_PER_SHARE=")[1].splitlines()[0].strip()
                     return _resp(
                         tool_calls=[
                             _tc(
@@ -230,7 +249,7 @@ async def test_full_six_stage_mcd_pipeline_with_mock_llm(tmp_path: Path) -> None
                                 "write_stage_artifact",
                                 {
                                     "filename": "03_valuation.md",
-                                    "content": "STATUS: OK\n估值路线：A 标准\n基准每股价值：$205.45\n",
+                                    "content": f"STATUS: OK\n估值路线：A 标准\n基准每股价值：${ps_val}\n",
                                 },
                             )
                         ]

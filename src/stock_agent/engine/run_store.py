@@ -65,6 +65,7 @@ class RunStore:
             "pipeline_status": "idle",  # idle | running | awaiting_checkpoint_1 | awaiting_checkpoint_2 | completed | blocked | error
             "current_stage": None,
             "error_message": "",
+            "stage1_rework_rounds": 0,
             "stage3_config": {
                 "target_return_pct": float(target_return_pct),
                 "margin_of_safety_pct": float(margin_of_safety_pct),
@@ -107,7 +108,24 @@ class RunStore:
         sp = self.state_path(run_id)
         if not sp.exists():
             raise FileNotFoundError(f"Run '{run_id}' not found.")
-        return json.loads(sp.read_text(encoding="utf-8"))
+        state = json.loads(sp.read_text(encoding="utf-8"))
+        state.setdefault("stage1_rework_rounds", 0)
+        stages_map = state.setdefault("stages", {})
+        for sid in STAGE_ORDER:
+            if sid not in stages_map:
+                stages_map[sid] = {
+                    "status": "pending",
+                    "artifact_status": "",
+                    "artifact_reason": "",
+                    "warnings": [],
+                    "model": "",
+                    "tokens": 0,
+                    "turns": 0,
+                    "started_at": None,
+                    "finished_at": None,
+                    "error": "",
+                }
+        return state
 
     def save_state(self, run_id: str, state: dict[str, Any]) -> None:
         state["updated_at"] = _now_iso()
@@ -175,6 +193,7 @@ class RunStore:
             "01a_core.md": "1a",
             "01b_history.md": "1b",
             "01_data.md": "1c",
+            "01d_audit.md": "1d",
             "02_assumptions.md": "2",
             "03_valuation.md": "3",
             "04_report.md": "4",

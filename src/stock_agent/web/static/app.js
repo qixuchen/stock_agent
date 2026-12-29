@@ -5,6 +5,7 @@ const ARTIFACT_TO_STAGE = {
   "01b_history.md": "1b",
   "01_market.md": "1b",
   "01_data.md": "1c",
+  "01d_audit.md": "1d",
   "02_assumptions.md": "2",
   "03_model.py": "3",
   "03_valuation.md": "3",
@@ -15,6 +16,7 @@ const STAGE_PRIMARY_ARTIFACT = {
   "1a": "01a_core.md",
   "1b": "01b_history.md",
   "1c": "01_data.md",
+  "1d": "01d_audit.md",
   "2": "02_assumptions.md",
   "3": "03_valuation.md",
   "4": "04_report.md",
@@ -391,7 +393,7 @@ function renderHeader() {
       primaryBtn.textContent = "下载 04_report.md";
       primaryBtn.dataset.action = "download_report";
     } else {
-      primaryBtn.textContent = "运行 1A → 1C（至检查点 1）";
+      primaryBtn.textContent = "运行 1A → 1D（至检查点 1）";
       primaryBtn.dataset.action = "phase_1";
     }
   }
@@ -697,6 +699,10 @@ function appendLogEvent(evt) {
     cls += " err";
     title = `✕ 阶段 ${String(evt.stage).toUpperCase()} 出错`;
     body = evt.error || "";
+  } else if (evt.type === "stage1_rework_triggered") {
+    cls += " err";
+    title = `↩ 阶段 1D 质检触发返工（第 ${evt.round || 1} 轮，最多 1 轮）`;
+    body = `打回目标: ${(evt.targets || []).map((s) => String(s).toUpperCase()).join(", ")} | 执行路径: ${(evt.rework_sequence || []).map((s) => String(s).toUpperCase()).join(" → ")}`;
   } else if (evt.type === "pipeline_paused") {
     cls += evt.status === "blocked" ? " err" : " ok";
     title = `◆ 流水线状态：${(PIPELINE_STATUS_LABELS[evt.status] || {}).text || evt.status}`;
@@ -734,6 +740,7 @@ async function openSettingsModal() {
   $("#set-m-1a").value = s.llm_model_stage_1a || "";
   $("#set-m-1b").value = s.llm_model_stage_1b || "";
   $("#set-m-1c").value = s.llm_model_stage_1c || "";
+  $("#set-m-1d").value = s.llm_model_stage_1d || "";
   $("#set-m-2").value = s.llm_model_stage_2 || "";
   $("#set-m-3").value = s.llm_model_stage_3 || "";
   $("#set-m-4").value = s.llm_model_stage_4 || "";
@@ -804,6 +811,7 @@ document.addEventListener("DOMContentLoaded", () => {
         llm_model_stage_1a: $("#set-m-1a").value.trim(),
         llm_model_stage_1b: $("#set-m-1b").value.trim(),
         llm_model_stage_1c: $("#set-m-1c").value.trim(),
+        llm_model_stage_1d: $("#set-m-1d").value.trim(),
         llm_model_stage_2: $("#set-m-2").value.trim(),
         llm_model_stage_3: $("#set-m-3").value.trim(),
         llm_model_stage_4: $("#set-m-4").value.trim(),

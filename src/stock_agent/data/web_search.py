@@ -26,6 +26,45 @@ PRICE_LEAK_KEYWORDS = (
     "目标价",
 )
 
+_STOP_WORDS = frozenset(
+    {
+        "the", "a", "an", "of", "for", "and", "or", "in", "on", "to", "with",
+        "from", "by", "about", "what", "is", "are", "how", "latest", "recent",
+    }
+)
+
+_RESULT_PRICE_RE = re.compile(
+    r"(?:price\s+target|target\s+price|stock\s+price|share\s+price|market\s+cap|"
+    r"p/e\s+ratio|trading\s+at\s+\$\d|trades\s+at\s+\$\d|股价|市值|目标价|市盈率)",
+    re.IGNORECASE,
+)
+
+
+def simplify_search_query(query: str, max_terms: int = 8) -> str:
+    """Compact overly verbose natural-language queries into focused keywords for better free-search recall."""
+    cleaned = re.sub(r'["\'“”‘’()\[\],;:!?/]+', " ", query)
+    tokens = [t for t in cleaned.split() if t]
+    if len(tokens) <= max_terms:
+        return " ".join(tokens)
+    kept = [t for t in tokens if t.lower() not in _STOP_WORDS]
+    return " ".join(kept[:max_terms]) if kept else " ".join(tokens[:max_terms])
+
+
+def filter_blind_search_results(
+    results: list[dict[str, str]],
+    forbid_price_for_ticker: str | None,
+) -> list[dict[str, str]]:
+    """Drop results that leak target stock price / market cap / price target when Stage 2 blind mode is active."""
+    if not forbid_price_for_ticker or not results:
+        return results
+    safe: list[dict[str, str]] = []
+    for item in results:
+        blob = f"{item.get('title', '')} {item.get('snippet', '')}"
+        if _RESULT_PRICE_RE.search(blob):
+            continue
+        safe.append(item)
+    return safe
+
 
 class WebSearchClient:
     """Web search with optional Stage-2 target-price query guard."""
@@ -59,21 +98,40 @@ class WebSearchClient:
                 }
 
         if self.tavily_api_key:
-            return await self._search_tavily(q_clean, max_results=max_results)
-        # Try DuckDuckGo Lite, then Bing RSS fallback, returning explicit status if blocked
-        ddg = await self._search_duckduckgo_lite(q_clean, max_results=max_results)
-        if ddg.get("results"):
-            return ddg
-        bing = await self._search_bing_rss(q_clean, max_results=max_results)
-        if bing.get("results"):
-            return bing
+            res = await self._search_tavily(q_clean, max_results=max_results)
+            res["results"] = filter_blind_search_results(res.get("results", []), forbid_price_for_ticker)
+            return res
+
+        # Try free providers with automatic query simplification for verbose prompts
+        simplified = simplify_search_query(q_clean)
+        queries_to_try = [q_clean] if simplified == q_clean else [simplified, q_clean]
+
+        for q_try in queries_to_try:
+            gnews = await self._search_google_news_rss(q_try, max_results=max_results)
+            safe_g = filter_blind_search_results(gnews.get("results", []), forbid_price_for_ticker)
+            if safe_g:
+                gnews["results"] = safe_g
+                return gnews
+
+            ddg = await self._search_duckduckgo_lite(q_try, max_results=max_results)
+            safe_d = filter_blind_search_results(ddg.get("results", []), forbid_price_for_ticker)
+            if safe_d:
+                ddg["results"] = safe_d
+                return ddg
+
+            bing = await self._search_bing_rss(q_try, max_results=max_results)
+            safe_b = filter_blind_search_results(bing.get("results", []), forbid_price_for_ticker)
+            if safe_b:
+                bing["results"] = safe_b
+                return bing
+
         return {
             "provider": "fallback_unavailable",
             "query": q_clean,
             "results": [],
             "status": "unavailable",
             "note": (
-                "Free web search backends returned 0 results (likely rate-limited/bot-blocked). "
+                "Free web search backends returned 0 usable results (likely rate-limited/bot-blocked). "
                 "Configure TAVILY_API_KEY in .env or Settings for reliable external web search, "
                 "or rely on sec_fulltext_search / sec_search_filing for statutory disclosures."
             ),
@@ -180,3 +238,39 @@ class WebSearchClient:
             if title and link:
                 results.append({"title": title, "url": link, "snippet": desc[:500]})
         return {"provider": "bing_rss", "query": query, "results": results}
+
+    async def _search_google_news_rss(self, query: str, max_results: int) -> dict[str, Any]:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        try:
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=httpx.Timeout(15.0),
+                follow_redirects=True,
+            ) as client:
+                resp = await client.get(
+                    "https://news.google.com/rss/search",
+                    params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                )
+                resp.raise_for_status()
+                xml = resp.text
+        except Exception as exc:
+            return {"provider": "google_news_rss", "query": query, "results": [], "error": str(exc)}
+
+        soup = BeautifulSoup(xml, "xml")
+        results: list[dict[str, str]] = []
+        for item in soup.find_all("item")[:max_results]:
+            title = item.title.get_text(strip=True) if item.title else ""
+            link = item.link.get_text(strip=True) if item.link else ""
+            pub_date = item.pubDate.get_text(strip=True) if item.pubDate else ""
+            raw_desc = item.description.get_text(strip=True) if item.description else ""
+            desc_clean = re.sub(r"\s+", " ", BeautifulSoup(raw_desc, "lxml").get_text(" ", strip=True))
+            if title and link:
+                snippet = f"[{pub_date}] {desc_clean}" if pub_date else desc_clean
+                results.append({"title": title, "url": link, "snippet": snippet[:500]})
+        return {"provider": "google_news_rss", "query": query, "results": results}

@@ -13,6 +13,7 @@ from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalSer
 
 from stock_agent.config import Settings
 from stock_agent.engine.pre_stage4_audit import PreStage4AuditResult, run_pre_stage4_audit
+from stock_agent.engine.stage1_audit import build_stage1_coverage_dossier
 from stock_agent.engine.stages import STAGES, render_stage_prompt
 from stock_agent.tools.toolkit import StageToolkit
 
@@ -57,6 +58,8 @@ class IsolatedStageSession:
         target_return_pct: float = 10.0,
         margin_of_safety_pct: float = 30.0,
         company_overrides: str = "",
+        rework_feedback: str = "",
+        rework_round: int = 0,
         max_turns: int = 32,
         on_event: EventCallback | None = None,
     ) -> None:
@@ -69,6 +72,8 @@ class IsolatedStageSession:
         self.target_return_pct = target_return_pct
         self.margin_of_safety_pct = margin_of_safety_pct
         self.company_overrides = company_overrides
+        self.rework_feedback = rework_feedback
+        self.rework_round = rework_round
         self.max_turns = max_turns
         self.on_event = on_event
 
@@ -134,7 +139,32 @@ class IsolatedStageSession:
         )
 
         audit_banner = ""
-        if self.stage_id == "4":
+        if self.stage_id == "1d":
+            audit_banner = build_stage1_coverage_dossier(
+                run_dir=self.run_dir,
+                ticker=self.ticker,
+                cache_dir=self.settings.cache_dir,
+                rework_round=self.rework_round,
+            )
+        elif self.rework_feedback.strip():
+            # Targeted 1-round Stage 1D rework pass: attach feedback + prior draft so good data isn't lost
+            rework_parts = [
+                "===== [SYSTEM_STAGE1D_REWORK_INSTRUCTIONS] =====",
+                f"阶段 1D 质检审计员发现以下可由法定文件补全的遗漏，请你在保留原有全部有效数据的前提下，按以下指令定向补全并重新写入完整产物（第 {max(1, self.rework_round)} 轮补充，最终轮）：",
+                self.rework_feedback.strip(),
+            ]
+            for out_fname in self.spec.output_files:
+                if out_fname in self.spec.forbidden_files:
+                    continue
+                prior_path = self.run_dir / out_fname
+                if prior_path.exists():
+                    prior_txt = prior_path.read_text(encoding="utf-8", errors="replace")
+                    rework_parts.append(
+                        f"\n----- 上一版 {out_fname}（请在此基础上补充修正，切勿丢失已有有效表格） -----\n{prior_txt}"
+                    )
+            rework_parts.append("===== END OF SYSTEM_STAGE1D_REWORK_INSTRUCTIONS =====")
+            audit_banner = "\n".join(rework_parts)
+        elif self.stage_id == "4":
             audit: PreStage4AuditResult = run_pre_stage4_audit(self.run_dir)
             if not audit.passed:
                 raise RuntimeError(

@@ -83,7 +83,7 @@ METRIC_TAGS: dict[str, tuple[str, list[str], str]] = {
         [
             "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
             "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
-            "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic",
+            "IncomeLossFromContinuingOperationsBeforeIncomeTaxes",
         ],
         "duration",
     ),
@@ -495,14 +495,19 @@ class SECEdgarClient:
                 await asyncio.sleep(wait)
             self._last_request_ts = time.monotonic()
 
-            async with httpx.AsyncClient(
-                headers=self._headers(),
-                timeout=httpx.Timeout(30.0, read=60.0),
-                follow_redirects=True,
-            ) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                content = resp.content
+            try:
+                async with httpx.AsyncClient(
+                    headers=self._headers(),
+                    timeout=httpx.Timeout(30.0, read=60.0),
+                    follow_redirects=True,
+                ) as client:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    content = resp.content
+            except httpx.HTTPError:
+                if cache_path.exists():
+                    return cache_path.read_bytes()
+                raise
 
         cache_path.write_bytes(content)
         return content
@@ -990,6 +995,60 @@ class SECEdgarClient:
                 if "ending_shares" not in tag_used:
                     tag_used["ending_shares"] = "synthesized:issued-treasury / dei:EntityCommonStockSharesOutstanding"
 
+        # Synthesize consolidated pretax_income from Domestic + Foreign when consolidated tag is absent
+        if "pretax_income" in selected_metrics:
+            existing_pt = {r["end"][:7]: r for r in annual_out.get("pretax_income", [])}
+            _, dom_entries = _extract_entries(
+                "us-gaap", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic"
+            )
+            _, for_entries = _extract_entries(
+                "us-gaap", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesForeign"
+            )
+            if dom_entries and for_entries:
+                def _annual_map(entries_list: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+                    out_m: dict[str, dict[str, Any]] = {}
+                    for e in entries_list:
+                        form = str(e.get("form", "")).upper()
+                        if form not in ("10-K", "10-K/A"):
+                            continue
+                        end = str(e.get("end", ""))
+                        start = e.get("start")
+                        val = e.get("val")
+                        if val is None or not end:
+                            continue
+                        dd = _days_between(start, end)
+                        if dd is None or not (330 <= dd <= 385):
+                            continue
+                        key = end[:7]
+                        prev = out_m.get(key)
+                        if prev is None or str(e.get("filed", "")) > str(prev.get("filed", "")):
+                            out_m[key] = e
+                    return out_m
+
+                dom_map = _annual_map(dom_entries)
+                for_map = _annual_map(for_entries)
+                for ym, de in dom_map.items():
+                    if ym not in existing_pt and ym in for_map:
+                        fe = for_map[ym]
+                        existing_pt[ym] = {
+                            "end": de["end"],
+                            "start": de.get("start"),
+                            "val": float(de["val"]) + float(fe["val"]),
+                            "unit": "USD",
+                            "form": str(de.get("form", "10-K")),
+                            "fy": de.get("fy"),
+                            "fp": "FY",
+                            "filed": str(de.get("filed", "")),
+                            "accession_number": str(de.get("accn", "")),
+                            "tag": "computed:Domestic+ForeignPretaxIncome",
+                        }
+                if existing_pt:
+                    annual_out["pretax_income"] = sorted(
+                        existing_pt.values(), key=lambda x: x["end"], reverse=True
+                    )[:years]
+                    if "pretax_income" not in tag_used:
+                        tag_used["pretax_income"] = "computed:Domestic+ForeignPretaxIncome"
+
         # Synthesize gross_profit if missing but revenue and cost_of_revenue exist
         if "gross_profit" in selected_metrics and "gross_profit" not in annual_out:
             rev_map = {r["end"][:7]: r for r in annual_out.get("revenue", [])}
@@ -1064,14 +1123,17 @@ class SECEdgarClient:
         # Collect sorted fiscal year keys (YYYY) from annual_out
         all_ends: set[str] = set()
         val_by_metric_yr: dict[str, dict[str, float]] = {}
+        tag_by_metric_yr: dict[str, dict[str, str]] = {}
         provenance_by_yr: dict[str, dict[str, str]] = {}
 
         for m, rows in annual_out.items():
             m_map: dict[str, float] = {}
+            t_map: dict[str, str] = {}
             for r in rows:
                 yr = str(r["end"])[:4]
                 if yr not in m_map:
                     m_map[yr] = float(r["val"])
+                    t_map[yr] = str(r.get("tag", ""))
                     all_ends.add(yr)
                     if yr not in provenance_by_yr and r.get("accession_number"):
                         provenance_by_yr[yr] = {
@@ -1081,6 +1143,7 @@ class SECEdgarClient:
                             "accn": str(r["accession_number"]),
                         }
             val_by_metric_yr[m] = m_map
+            tag_by_metric_yr[m] = t_map
 
         sorted_years = sorted(all_ends, reverse=True)[:years]
 
@@ -1167,14 +1230,33 @@ class SECEdgarClient:
         _ratio_series("capex_to_net_income", lambda y: _pct(_get("capex", y), _get("net_income", y)))
         _ratio_series("dividend_payout_ratio", lambda y: _pct(_get("dividends_paid", y), _get("net_income", y)))
 
+        def _total_debt_no_double_count(y: str) -> float | None:
+            """Compute total interest-bearing debt without double-counting LongTermDebtCurrent inside LongTermDebt."""
+            ltd = _get("long_term_debt", y)
+            std = _get("short_term_debt", y)
+            if ltd is None and std is None:
+                return None
+            ltd_val = ltd or 0.0
+            std_val = std or 0.0
+            ltd_tag = tag_by_metric_yr.get("long_term_debt", {}).get(y, "")
+            std_tag = tag_by_metric_yr.get("short_term_debt", {}).get(y, "")
+            # LongTermDebt / LongTermDebtAndCapitalLeaseObligations ALREADY include current portion!
+            if ltd is not None and ltd_tag in ("LongTermDebt", "LongTermDebtAndCapitalLeaseObligations") and std_tag == "LongTermDebtCurrent":
+                return ltd_val
+            return ltd_val + std_val
+
         def _eff_debt_rate(y: str) -> str | None:
             ie = _get("interest_expense", y)
-            ltd = _get("long_term_debt", y) or 0.0
-            std = _get("short_term_debt", y) or 0.0
-            tot_d = ltd + std
-            if ie is None or tot_d <= 0:
+            tot_d = _total_debt_no_double_count(y)
+            if ie is None or tot_d is None or tot_d <= 0:
                 return None
             return f"{ie / tot_d * 100:.2f}%"
+
+        def _total_debt_str(y: str) -> str | None:
+            tot_d = _total_debt_no_double_count(y)
+            if tot_d is None:
+                return None
+            return f"{tot_d / 1e6:,.1f}"
 
         def _lt_debt_years(y: str) -> str | None:
             ltd = _get("long_term_debt", y)
@@ -1183,6 +1265,7 @@ class SECEdgarClient:
                 return None
             return f"{ltd / ni:.1f}y"
 
+        _ratio_series("total_debt_dedup_USDm", _total_debt_str)
         _ratio_series("effective_debt_interest_rate", _eff_debt_rate)
         _ratio_series("lt_debt_to_net_income_years", _lt_debt_years)
 
@@ -1210,6 +1293,8 @@ class SECEdgarClient:
             "notes": (
                 "Compact zero-truncation SEC EDGAR XBRL summary (latest filed version per period for restatements). "
                 "ending_shares falls back to (CommonStockSharesIssued - TreasuryStockShares) and 10-K DEI cover page when needed. "
+                "total_debt_dedup_USDm avoids double-counting LongTermDebtCurrent when long_term_debt uses total LongTermDebt; "
+                "effective_debt_interest_rate divides interest_expense by deduped bond/note debt (excluding finance leases if reported separately). "
                 "Verify segment tables, footnotes, non-GAAP reconciliations, leases, and one-time items via sec_search_filing."
             ),
         }
