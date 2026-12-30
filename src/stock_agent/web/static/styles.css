@@ -1029,7 +1029,7 @@ html, body {
   top: 0;
   right: 0;
   bottom: 0;
-  width: 520px;
+  width: 700px;
   max-width: 96vw;
   background: #ffffff;
   border-left: 1px solid var(--border-strong);
@@ -1040,7 +1040,7 @@ html, body {
   transition: width 0.2s ease;
 }
 .metric-drawer.wide {
-  width: min(95vw, 1260px);
+  width: min(96vw, 1380px);
 }
 .drawer-tabs-seg .seg-btn {
   padding: 4px 9px;

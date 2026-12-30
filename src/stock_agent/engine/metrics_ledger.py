@@ -179,6 +179,63 @@ def _extract_discount_rate_facts(run_dir: Path) -> dict[str, dict[str, str]]:
     return out
 
 
+def _extract_market_snapshot(run_dir: Path) -> dict[str, str]:
+    """Extract observed PE, Forward PE, P/FCF, FCF yield, dividend yield, and market cap from 01_market.md."""
+    mp = run_dir / "01_market.md"
+    if not mp.exists():
+        return {}
+    text = mp.read_text(encoding="utf-8", errors="replace")
+    out: dict[str, str] = {}
+
+    for line in text.splitlines():
+        if "|" not in line:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        k, v = cells[0], cells[1]
+        if not out.get("pe_ttm") and re.search(r"TTM\s*PE|当前PE（TTM）|^PE$", k, re.IGNORECASE):
+            m = re.search(r"(\d+(?:\.\d+)?x)", v, re.IGNORECASE)
+            if m:
+                out["pe_ttm"] = m.group(1)
+        if not out.get("pe_fwd") and re.search(r"远期\s*PE", k, re.IGNORECASE):
+            xs = re.findall(r"(\d+(?:\.\d+)?x)", v, re.IGNORECASE)
+            if xs:
+                # If row is "当前PE（TTM）／远期PE | 24.20x／19.14x"
+                if re.search(r"TTM", k, re.IGNORECASE) and len(xs) >= 2:
+                    out.setdefault("pe_ttm", xs[0])
+                    out["pe_fwd"] = xs[1]
+                else:
+                    out["pe_fwd"] = xs[0]
+        if not out.get("p_fcf") and re.search(r"P/FCF", k, re.IGNORECASE):
+            m = re.search(r"(\d+(?:\.\d+)?x)", v, re.IGNORECASE)
+            if m:
+                out["p_fcf"] = m.group(1)
+        if not out.get("fcf_yield") and re.search(r"(核心.*现金流|FCF).*收益率", k, re.IGNORECASE):
+            m = re.search(r"(-?\d+(?:\.\d+)?%)", v)
+            if m:
+                out["fcf_yield"] = m.group(1)
+        if not out.get("div_yield") and re.search(r"股息率", k):
+            m = re.search(r"(-?\d+(?:\.\d+)?%)", v)
+            if m:
+                out["div_yield"] = m.group(1)
+        if not out.get("market_cap") and re.search(r"市值", k):
+            m = re.search(r"(\$[0-9,]+(?:\.\d+)?\s*(?:bn|m|B|M|亿)?)", v)
+            if m:
+                out["market_cap"] = m.group(1)
+
+    # Prose fallback (e.g. MSFT has P/FCF 57.43x in paragraph text)
+    if not out.get("p_fcf"):
+        m = re.search(r"P/FCF\s*([0-9]+(?:\.[0-9]+)?x)", text, re.IGNORECASE)
+        if m:
+            out["p_fcf"] = m.group(1)
+    if not out.get("market_cap"):
+        m = re.search(r"市值\s*(\$[0-9,]+(?:\.[0-9]+)?\s*(?:bn|m|B|M)?)", text)
+        if m:
+            out["market_cap"] = m.group(1)
+    return out
+
+
 def _extract_relative_val_summary(run_dir: Path) -> str | None:
     """Extract concise implied price range from 03_valuation.md §5 / §5.3 if available."""
     vp = run_dir / "03_valuation.md"
@@ -407,6 +464,7 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
 
     amap = build_assumptions_provenance(run_dir)
     dr_facts = _extract_discount_rate_facts(run_dir)
+    mkt_snap = _extract_market_snapshot(run_dir)
     currency = str(facts.get("currency", "USD"))
     cur = "$" if currency == "USD" else f"{currency} "
     tcur = _tex_cur(currency)
@@ -1413,8 +1471,137 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
     )
 
     # ============================================================
-    # Layer 1: 一级合成 (Ke, NOPAT, 永续再投资率)
+    # Layer 1: 一级合成 (Ke, NOPAT, 永续再投资率, 总市值, 每股收益 EPS, 股息率)
     # ============================================================
+    mcap_calc_m = float(price) * float(shares0) if (price is not None and shares0 is not None) else None
+    mcap_val_str = mkt_snap.get("market_cap") or (
+        f"{cur}{_fnum(mcap_calc_m, 0)}m" if mcap_calc_m is not None else "见 01_market.md"
+    )
+    mcap_tex = (
+        rf"\text{{总市值}} = P_0 \times N_0 = {tcur}{_tex_num(price, 2)} \times {_tex_num(shares0, 1)}\text{{m 股}} = \mathbf{{{tcur}{_tex_num(mcap_calc_m, 1)}\text{{m}}}}"
+        if mcap_calc_m is not None
+        else ""
+    )
+    add_metric(
+        mid="market_cap",
+        name="总市值（Market Capitalization）",
+        short_name="总市值",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=1,
+        branch="aux",
+        aliases=["总市值", "当前市值", "市值", "Market Cap"],
+        definition="市场给予公司全部普通股股权的总定价；等于当前股价乘以总股本（阶段 1C/1D/2 物理隔离，不参与盲测假设）。",
+        formula="总市值 = 当前股价 × 总股本",
+        formula_latex=r"\text{Market Cap} = P_0 \times N_0",
+        current_value=mcap_val_str,
+        calculation=(
+            f"当前股价 {cur}{_fnum(price, 2)} × 稀释股数 {_fnum(shares0, 1)}m = {cur}{_fnum(mcap_calc_m, 1)}m（01_market.md 快照：{mkt_snap.get('market_cap', mcap_val_str)}）"
+            if mcap_calc_m is not None
+            else "详见 01_market.md"
+        ),
+        inputs=[
+            {"id": "current_price", "role": "估值日收盘价"},
+            {"id": "shares0", "role": "稀释总股本"},
+        ],
+        scenario_calculations=_uniform_sc_calc(mcap_tex, f"总市值 = {mcap_val_str}"),
+        source="01_market.md · Yahoo Finance",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
+    eps0 = float(ni0) / float(shares0) if (ni0 is not None and shares0) else None
+    eps_val_str = f"{cur}{_fnum(eps0, 2)}/股" if eps0 is not None else "见 01_data.md §4"
+    eps_tex = (
+        rf"\text{{EPS}}_0^{{\text{{norm}}}} = \frac{{\text{{NI}}_0^{{\text{{norm}}}}}}{{N_0}} = \frac{{{tcur}{_tex_num(ni0, 1)}\text{{m}}}}{{{_tex_num(shares0, 1)}\text{{m 股}}}} = \mathbf{{{tcur}{_tex_num(eps0, 2)}/\text{{股}}}}"
+        if eps0 is not None
+        else ""
+    )
+    add_metric(
+        mid="eps",
+        name="每股收益（Diluted EPS）",
+        short_name="每股收益 EPS",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=1,
+        branch="aux",
+        aliases=["稀释EPS", "正常化EPS", "每股收益", "每股盈利", "EPS"],
+        definition="归属于每股普通股的税后净利润；起点正常化 EPS 用于计算当前市盈率（PE），未来第 10 年预测 EPS 则是股东回报模型推算终期股价的核心基数。",
+        formula="EPS = 归属普通股净利润 ÷ 稀释股数",
+        formula_latex=r"\text{EPS} = \frac{\text{归属普通股净利润 (NI)}}{\text{加权稀释股数 }(N)}",
+        current_value=eps_val_str,
+        calculation=(
+            f"起点正常化净利润 {cur}{_fnum(ni0, 1)}m ÷ 期初稀释股数 {_fnum(shares0, 1)}m 股 = {cur}{_fnum(eps0, 2)}/股"
+            + (
+                f"（基准情景第 10 年预测 EPS = {cur}{_fnum(base_sc.get('eps10'), 2)}/股）"
+                if base_sc.get("eps10") is not None
+                else ""
+            )
+            if eps0 is not None
+            else "详见 01_data.md §4 正常化表"
+        ),
+        inputs=[
+            {"id": "ni_pretax_norm", "role": "起点正常化净利润"},
+            {"id": "shares0", "role": "期初稀释股数"},
+        ],
+        timeline=[
+            *(
+                [{"stage": "起点正常化 EPS (TTM)", "value": f"{cur}{_fnum(eps0, 2)}", "note": "正常化起点"}]
+                if eps0 is not None
+                else []
+            ),
+            *(
+                [{"stage": "第 1 年 EPS (基准)", "value": f"{cur}{_fnum(yearly[0]['eps'], 2)}", "note": "股东回报模型"}]
+                if yearly and yearly[0].get("eps") is not None
+                else []
+            ),
+            *(
+                [{"stage": "第 5 年 EPS (基准)", "value": f"{cur}{_fnum(yearly[4]['eps'], 2)}", "note": "前5年末"}]
+                if len(yearly) >= 5 and yearly[4].get("eps") is not None
+                else []
+            ),
+            *(
+                [{"stage": "第 10 年 EPS (基准)", "value": f"{cur}{_fnum(base_sc.get('eps10'), 2)}", "note": "期末退出基数"}]
+                if base_sc.get("eps10") is not None
+                else []
+            ),
+        ],
+        scenario_calculations=_uniform_sc_calc(eps_tex, f"起点正常化 EPS = {eps_val_str}"),
+        source="01_data.md §4 & 03_valuation.md §1",
+    )
+
+    dy_str = mkt_snap.get("div_yield") or "见 01_market.md"
+    dy_tex = (
+        rf"\text{{股息率}} = \frac{{\text{{年化每股分红 DPS}}}}{{P_0}} = \mathbf{{\text{{{_tex_esc(dy_str)}}}}} \quad (P_0 = {tcur}{_tex_num(price, 2)})"
+        if (mkt_snap.get("div_yield") and price is not None)
+        else ""
+    )
+    add_metric(
+        mid="dividend_yield",
+        name="股息率与每股分红（Dividend Yield / DPS）",
+        short_name="股息率 / DPS",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=1,
+        branch="aux",
+        aliases=["现金股息率", "平均股息率", "股息率", "每股分红", "DPS"],
+        definition="每年派发给股东的每股现金股利占当前股价的比例，衡量股票的直接现金分红回报水平。",
+        formula="股息率 = 年化每股现金分红 (DPS) ÷ 当前股价",
+        formula_latex=r"\text{Dividend Yield} = \frac{\text{DPS}_{\text{年化}}}{P_0}",
+        current_value=dy_str,
+        calculation=(
+            f"当前股息率 = {dy_str}"
+            + (
+                f"；基准情景未来 10 年预计累计每股分红 = {cur}{_fnum(base_sc.get('cum_dps'), 2)}/股"
+                if base_sc.get("cum_dps") is not None
+                else ""
+            )
+        ),
+        inputs=[{"id": "current_price", "role": "当前买入价分母"}],
+        scenario_calculations=_uniform_sc_calc(dy_tex, f"当前股息率 = {dy_str}"),
+        source="01_market.md & 03_valuation.md §3",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
     ke_sc_vals = _sc_dict("ke", lambda v: _fpct(v, 2)) if has_facts else {k: "待阶段 3 计算" for k in SCENARIO_KEYS}
     ke_base_f = base_sc.get("ke")
     ke_sc_calcs: dict[str, dict[str, str]] = {}
@@ -1548,8 +1735,119 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
     )
 
     # ============================================================
-    # Layer 2: 核心驱动 (WACC, FCFF, 年均净缩股)
+    # Layer 2: 核心驱动 (WACC, FCFF, 年均净缩股) + 市场估值倍数 (PE, P/FCF, EV/EBIT)
     # ============================================================
+    norm_pe_calc = float(price) / eps0 if (price is not None and eps0 and eps0 > 0) else None
+    pe_ttm_str = mkt_snap.get("pe_ttm")
+    pe_fwd_str = mkt_snap.get("pe_fwd")
+    pe_display = pe_ttm_str or (f"{norm_pe_calc:.2f}x" if norm_pe_calc is not None else "见 01_market.md")
+    pe_tex_lines: list[str] = []
+    if norm_pe_calc is not None and eps0 is not None and price is not None:
+        pe_tex_lines.append(
+            rf"\text{{正常化 PE}} &= \frac{{P_0}}{{\text{{EPS}}_0^{{\text{{norm}}}}}} = \frac{{{tcur}{_tex_num(price, 2)}}}{{{tcur}{_tex_num(eps0, 2)}}} = \mathbf{{{norm_pe_calc:.2f}\text{{x}}}}"
+        )
+    if pe_ttm_str:
+        pe_tex_lines.append(rf"\text{{市场快照 TTM PE (GAAP)}} &= \text{{{_tex_esc(pe_ttm_str)}}}")
+    if pe_fwd_str:
+        pe_tex_lines.append(rf"\text{{市场一致远期 PE}} &= \text{{{_tex_esc(pe_fwd_str)}}}")
+    pe_calc_tex = (r"\begin{aligned} " + r" \\ ".join(pe_tex_lines) + r" \end{aligned}") if pe_tex_lines else ""
+
+    add_metric(
+        mid="pe_ratio",
+        name="市盈率（PE / P/E Ratio）",
+        short_name="市盈率 PE",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=2,
+        branch="aux",
+        aliases=["市盈率", "静态PE", "动态PE", "滚动PE", "TTM PE", "历史PE中位数", "历史PE", "同业PE", "远期PE", "P/E", "PE"],
+        definition="衡量投资者为每 1 元净利润支付的价格倍数（静态回本年数）；区分 GAAP 报告口径（TTM PE）、剔除一次性损益的正常化 PE，以及预期远期 PE。",
+        formula="PE = 当前股价 ÷ 每股收益 (EPS) = 总市值 ÷ 净利润",
+        formula_latex=r"\text{PE} = \frac{P_0}{\text{EPS}} = \frac{\text{总市值}}{\text{净利润}}",
+        current_value=pe_display,
+        calculation=(
+            f"市场快照 TTM PE = {pe_ttm_str or 'N/A'}"
+            + (f"；远期 PE = {pe_fwd_str}" if pe_fwd_str else "")
+            + (f"；按起点正常化 EPS {cur}{_fnum(eps0, 2)} 计，正常化 PE = {norm_pe_calc:.2f}x" if norm_pe_calc is not None else "")
+        ),
+        inputs=[
+            {"id": "current_price", "role": "当前股价分子"},
+            {"id": "eps", "role": "每股收益分母"},
+        ],
+        scenario_calculations=_uniform_sc_calc(pe_calc_tex, f"当前 PE = {pe_display}"),
+        source="01_market.md & 01_data.md §7 · Yahoo Finance",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
+    pfcf_str = mkt_snap.get("p_fcf") or "见 01_market.md"
+    fcfy_str = mkt_snap.get("fcf_yield") or ""
+    pfcf_tex = (
+        rf"\begin{{aligned}} \text{{P/FCF}} &= \frac{{\text{{总市值}}}}{{\text{{TTM FCF}}}} = \mathbf{{\text{{{_tex_esc(pfcf_str)}}}}} \\ \text{{FCF 收益率}} &= \frac{{1}}{{\text{{P/FCF}}}} = \mathbf{{\text{{{_tex_esc(fcfy_str)}}}}} \end{{aligned}}"
+        if (mkt_snap.get("p_fcf") and fcfy_str)
+        else (rf"\text{{P/FCF}} = \mathbf{{\text{{{_tex_esc(pfcf_str)}}}}}" if mkt_snap.get("p_fcf") else "")
+    )
+    add_metric(
+        mid="p_fcf",
+        name="市现率（P/FCF）与自由现金流收益率",
+        short_name="市现率 P/FCF",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=2,
+        branch="aux",
+        aliases=["市现率", "核心现金流收益率", "自由现金流收益率", "FCF收益率", "P/FCF"],
+        definition="总市值相对 TTM 自由现金流（FCF = 经营现金流 − 资本开支）的倍数；其倒数即自由现金流收益率。注意：处于资本开支高峰期的企业，当前 P/FCF 会阶段性偏高。",
+        formula="P/FCF = 总市值 ÷ TTM FCF；自由现金流收益率 = TTM FCF ÷ 总市值 = 1 ÷ (P/FCF)",
+        formula_latex=r"\text{P/FCF} = \frac{\text{总市值}}{\text{FCF}_{\text{TTM}}},\quad \text{FCF Yield} = \frac{\text{FCF}_{\text{TTM}}}{\text{总市值}} = \frac{1}{\text{P/FCF}}",
+        current_value=f"{pfcf_str}" + (f" ({fcfy_str})" if fcfy_str else ""),
+        calculation=(
+            f"当前 P/FCF = {pfcf_str}" + (f"，对应核心自由现金流收益率 = {fcfy_str}" if fcfy_str else "")
+        ),
+        inputs=[{"id": "market_cap", "role": "总市值分子"}],
+        scenario_calculations=_uniform_sc_calc(pfcf_tex, f"当前 P/FCF = {pfcf_str}"),
+        source="01_market.md & 01_data.md §7",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
+    mkt_ev_m = (
+        mcap_calc_m + float(nd or 0.0) - float(non_op or 0.0)
+        if mcap_calc_m is not None
+        else None
+    )
+    ev_ebit_calc = mkt_ev_m / float(ebit0) if (mkt_ev_m is not None and ebit0 and float(ebit0) > 0) else None
+    ev_ebit_str = f"{ev_ebit_calc:.2f}x" if ev_ebit_calc is not None else "见 01_data.md §7"
+    ev_ebit_tex = (
+        rf"\begin{{aligned}} \text{{市场隐含 EV}} &= \text{{总市值}} + \text{{净负债}} - \text{{非经营资产}} \\ &= {_tex_num(mcap_calc_m, 1)} + ({_tex_num(nd or 0.0, 1)}) - {_tex_num(non_op or 0.0, 1)} = {tcur}{_tex_num(mkt_ev_m, 1)}\text{{m}} \\ \text{{当前 EV/EBIT}} &= \frac{{{_tex_num(mkt_ev_m, 1)}}}{{{_tex_num(ebit0, 1)}}} = \mathbf{{{ev_ebit_calc:.2f}\text{{x}}}} \end{{aligned}}"
+        if ev_ebit_calc is not None
+        else ""
+    )
+    add_metric(
+        mid="ev_ebit",
+        name="企业价值倍数（EV/EBIT）",
+        short_name="企业价值倍数 EV/EBIT",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=2,
+        branch="aux",
+        aliases=["企业价值倍数", "同业EV/EBIT", "EV/EBIT"],
+        definition="剔除资本结构（现金/负债差异）与税率干扰后的核心经营估值倍数，最适合跨公司横向比较经营资产的定价高低。",
+        formula="EV/EBIT = (总市值 + 净负债 − 非经营资产) ÷ 正常化营业利润 (EBIT)",
+        formula_latex=r"\text{EV/EBIT} = \frac{\text{总市值} + \text{净负债} - \text{非经营资产}}{\text{EBIT}_0^{\text{norm}}}",
+        current_value=ev_ebit_str,
+        calculation=(
+            f"市场隐含 EV {cur}{_fnum(mkt_ev_m, 1)}m ÷ 起点正常化 EBIT {cur}{_fnum(ebit0, 1)}m = {ev_ebit_calc:.2f}x"
+            if ev_ebit_calc is not None
+            else "详见 01_data.md §7 同业表"
+        ),
+        inputs=[
+            {"id": "market_cap", "role": "当前股权市值"},
+            {"id": "net_debt", "role": "加回净负债/扣净现金"},
+            {"id": "ebit_norm", "role": "正常化 EBIT 分母"},
+        ],
+        scenario_calculations=_uniform_sc_calc(ev_ebit_tex, f"当前 EV/EBIT = {ev_ebit_str}"),
+        source="01_market.md & 01_data.md §7",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
     wacc_sc_vals = _sc_dict("wacc", lambda v: _fpct(v, 2)) if has_facts else {k: "待阶段 3 计算" for k in SCENARIO_KEYS}
     wacc_base_f = base_sc.get("wacc")
     wacc_sc_calcs: dict[str, dict[str, str]] = {}
@@ -1943,7 +2241,7 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         node_type="derived",
         layer=3,
         branch="aux",
-        aliases=["相对估值法", "相对估值", "EV/EBIT", "P/FCF", "远期PE"],
+        aliases=["相对估值法", "相对估值"],
         definition="以公司自身历史估值中位数及可比同业中位数倍数为锚，测算市场按同类定价给予的隐含股价（纯事实倍数乘以当前正常化业绩，不依赖未来主观预测假设）。",
         formula="PE/P-FCF 隐含股价 = 正常化每股指标 × 中位数倍数；EV 类倍数 = (经营指标 × EV倍数 − 净负债 + 非经营资产) ÷ 股本",
         formula_latex=r"V_{\text{PE}} = \text{EPS}_0 \times \text{PE}_{\text{med}},\quad V_{\text{EV/EBIT}} = \frac{\text{EBIT}_0 \times (\text{EV/EBIT})_{\text{med}} - \text{净负债} + \text{非经营资产}}{N_0}",
@@ -1951,6 +2249,9 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         calculation="对有效样本不足（<3 家）或基数受峰值 CapEx/一次性损益扭曲的倍数标 N/A 或降权，不强行估填。",
         scenario_calculations=_uniform_sc_calc(rel_tex, f"相对估值法隐含参考价 = {rel_val_str}"),
         inputs=[
+            {"id": "pe_ratio", "role": "PE 倍数参考"},
+            {"id": "p_fcf", "role": "P/FCF 倍数参考"},
+            {"id": "ev_ebit", "role": "EV/EBIT 倍数参考"},
             {"id": "ebit_norm", "role": "EV/EBIT 经营基数"},
             {"id": "ni_pretax_norm", "role": "PE 盈利基数"},
             {"id": "net_debt", "role": "EV 股权桥接"},
