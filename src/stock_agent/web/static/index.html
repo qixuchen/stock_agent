@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Stock Agent — 6阶段隔离基本面估值工作台</title>
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -323,17 +324,21 @@
     </div>
   </div>
 
-  <!-- Right Slide-Over Financial Metrics Lookup Drawer -->
+  <!-- Right Slide-Over Financial Metrics Lookup & DAG Drawer -->
   <div id="metric-drawer-backdrop" class="drawer-backdrop hidden"></div>
-  <aside id="metric-drawer" class="metric-drawer hidden" aria-label="金融指标查询表">
+  <aside id="metric-drawer" class="metric-drawer hidden" aria-label="金融指标查询表与计算链">
     <div class="drawer-head">
       <div class="drawer-title-row">
-        <span class="drawer-title">📖 金融指标查询表</span>
+        <span class="drawer-title">📖 指标查询与计算链</span>
         <span id="drawer-ticker-badge" class="badge badge-muted"></span>
       </div>
       <div class="drawer-head-actions">
-        <button id="btn-drawer-all" class="btn btn-ghost btn-xs" type="button">全部指标</button>
-        <button id="btn-drawer-download" class="btn btn-ghost btn-xs" type="button" title="下载完整指标查询表 Markdown">下载 .md</button>
+        <div class="segmented drawer-tabs-seg" role="tablist">
+          <button id="btn-drawer-tab-detail" class="seg-btn active" type="button" data-drawer-tab="detail">指标详情</button>
+          <button id="btn-drawer-tab-dag" class="seg-btn" type="button" data-drawer-tab="dag">🕸️ 计算链全景</button>
+          <button id="btn-drawer-tab-dir" class="seg-btn" type="button" data-drawer-tab="directory">全部指标</button>
+        </div>
+        <button id="btn-drawer-download" class="btn btn-ghost btn-xs" type="button" title="下载完整指标查询表与计算链 Markdown">下载 .md</button>
         <button id="btn-drawer-close" class="drawer-close" type="button" title="关闭 (Esc)">&times;</button>
       </div>
     </div>
@@ -343,6 +348,7 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>
 
+  <script src="/static/vendor/katex/katex.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

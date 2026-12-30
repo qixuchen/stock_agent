@@ -712,19 +712,59 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
     scens_out: dict[str, Any] = {}
     for name, sc in res["scenarios"].items():
         p: ScenarioParamsA = sc["params"]
+        d = sc["dcf"]
+        sh = sc["sh"]
+        d_yearly = d.get("yearly") or []
+        y1_ebit = d_yearly[0]["ebit"] if d_yearly else None
+        y10_ebit = d_yearly[-1]["ebit"] if d_yearly else None
+        y1_fcff = d_yearly[0]["fcff"] if d_yearly else None
+        y10_fcff = d_yearly[-1]["fcff"] if d_yearly else None
+        ri_term = d.get("ri_term")
+        y11_fcff = (
+            y10_ebit * (1.0 + p.g_term) * (1.0 - p.tax_rate) * (1.0 - ri_term)
+            if (y10_ebit is not None and ri_term is not None)
+            else None
+        )
+        tv10 = (
+            y11_fcff / (p.wacc - p.g_term)
+            if (y11_fcff is not None and p.wacc > p.g_term)
+            else None
+        )
         scens_out[name] = {
-            "per_share": _clean(sc["dcf"]["per_share"]),
+            "per_share": _clean(d["per_share"]),
             "current_mos": _clean(sc["current_mos"]),
-            "pv_fcff": _clean(sc["dcf"]["pv_fcff"]),
-            "pv_tv": _clean(sc["dcf"]["pv_tv"]),
-            "tv_share": _clean(sc["dcf"]["tv_share"]),
-            "ev": _clean(sc["dcf"]["ev"]),
-            "eq_val": _clean(sc["dcf"]["eq_val"]),
-            "irr": _clean(sc["sh"]["irr"]),
-            "term_price": _clean(sc["sh"]["term_price"]),
-            "eps10": _clean(sc["sh"]["rows"][-1]["eps"]),
-            "cum_dps": _clean(sc["sh"]["cum_dps"]),
-            "net_share_shrink_end": _clean(sc["sh"]["net_share_shrink_end"]),
+            "pv_fcff": _clean(d["pv_fcff"]),
+            "pv_tv": _clean(d["pv_tv"]),
+            "tv_share": _clean(d["tv_share"]),
+            "ev": _clean(d["ev"]),
+            "eq0": _clean(d.get("eq0")),
+            "eq_val": _clean(d["eq_val"]),
+            "div_deduction_total": _clean(d.get("div_deduction_total")),
+            "ri_term": _clean(ri_term),
+            "y1_ebit": _clean(y1_ebit),
+            "y10_ebit": _clean(y10_ebit),
+            "y1_fcff": _clean(y1_fcff),
+            "y10_fcff": _clean(y10_fcff),
+            "y11_fcff": _clean(y11_fcff),
+            "tv10": _clean(tv10),
+            "irr": _clean(sh["irr"]),
+            "term_price": _clean(sh["term_price"]),
+            "eps10": _clean(sh["rows"][-1]["eps"]),
+            "cum_dps": _clean(sh["cum_dps"]),
+            "net_share_shrink_end": _clean(sh["net_share_shrink_end"]),
+            "buy_prices_by_return": {f"{k:g}%": _clean(v) for k, v in (sh.get("buy_prices_by_return") or {}).items()},
+            "g1": _clean(p.g1),
+            "g2": _clean(p.g2),
+            "ri1": _clean(p.ri1),
+            "ri2": _clean(p.ri2),
+            "roiic1": _clean(p.roiic1),
+            "roiic2": _clean(p.roiic2),
+            "roiic_term": _clean(p.roiic_term),
+            "tax_rate": _clean(p.tax_rate),
+            "payout_ratio": _clean(p.payout_ratio),
+            "sbc_dilution_rate": _clean(p.sbc_dilution_rate),
+            "marginal_debt_rate": _clean(p.marginal_debt_rate),
+            "target_debt_to_ebit": _clean(p.target_debt_to_ebit),
             "wacc": _clean(p.wacc),
             "ke": _clean(p.ke),
             "g_term": _clean(p.g_term),

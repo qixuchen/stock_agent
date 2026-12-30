@@ -759,6 +759,126 @@ def test_metrics_ledger_normalizes_legacy_raw_route_a_facts(tmp_path: Path):
     assert by_id["irr"]["current_value"] == "15.21%"
 
 
+def test_metrics_ledger_dag_acyclicity_recursive_assumptions_and_zero_branch_pruning(tmp_path: Path):
+    """Verify Route A DAG solid edges are strictly acyclic, recursive assumption propagation works,
+    inapplicable zero branches are pruned, and Option C detail tables attach to the 3 key leaves."""
+    from stock_agent.engine.metrics_ledger import build_metrics_ledger, render_metrics_ledger_markdown
+
+    run_dir = tmp_path / "run_dag_test"
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(json.dumps({"ticker": "TEST", "company": "TestCorp"}), encoding="utf-8")
+    (run_dir / "01_data.md").write_text(
+        "# 4. 正常化表\n\n"
+        "|项目|报告值|调整|正常化值|\n|---|---:|---:|---:|\n|营业利润|1000|+50|1050|\n\n"
+        "# 5. 估值桥接表\n\n"
+        "|项目|金额|处理|\n|---|---:|---|\n|有息负债|500|扣减|\n|现金|800|加回|\n\n"
+        "# 7. 折现率输入\n\n"
+        "|指标|数值|来源|\n|---|---|---|\n"
+        "|美国10年国债|4.50%|FRED DGS10|\n"
+        "|AAA优质公司债|5.20%|FRED AAA|\n"
+        "|TEST原始Beta|1.10|Yahoo|\n"
+        "|美国隐含ERP|4.60%|Damodaran|\n",
+        encoding="utf-8",
+    )
+    (run_dir / "02_assumptions.md").write_text(
+        "## B0. 分部增长与营业利润汇总\n\n"
+        "|分部|起点EBIT|前5年增速|\n|---|---:|---:|\n|Core|1050|10.0%|\n\n"
+        "## B. 参数表\n\n"
+        "|参数|历史参考|悲观|基准|乐观|推导依据|\n|---|---|---|---|---|---|\n"
+        "|前/后5年营业利润增长|10%|6% / 4%|10% / 6%|13% / 8%|核心稳健|\n"
+        "|有效税率|20%|21%|20%|19%|中性|\n"
+        "|前/后5年再投资率|30%|30% / 20%|25% / 15%|20% / 12%|高转换|\n"
+        "|前/后5年及永续ROIIC|35%|20% / 18% / 15%|30% / 25% / 20%|38% / 32% / 25%|护城河|\n",
+        encoding="utf-8",
+    )
+    # Zero exog_growth and zero cash_interest_rate -> both conditional branches must be pruned
+    (run_dir / "03_facts.json").write_text(
+        json.dumps(
+            {
+                "route": "A",
+                "company": "TestCorp",
+                "ticker": "TEST",
+                "currency": "USD",
+                "start_date": "2026-09-30",
+                "price_date": "2026-12-28",
+                "s": 0.2438,
+                "current_price": 100.0,
+                "shares0": 100.0,
+                "ebit0": 1050.0,
+                "ni0": 800.0,
+                "base_scenario_key": "基准",
+                "bridge": {"cash_and_marketable": 800.0, "total_debt": 500.0, "net_debt_total": -300.0, "non_operating_assets": 0.0, "equity_adjustment": 300.0},
+                "scenarios": {
+                    "基准": {
+                        "per_share": 120.0, "current_mos": 0.167, "pv_fcff": 4500.0, "pv_tv": 7200.0,
+                        "tv_share": 0.615, "ev": 11700.0, "eq_val": 12000.0, "irr": 0.125,
+                        "term_price": 260.0, "eps10": 13.0, "cum_dps": 15.0, "net_share_shrink_end": 0.02,
+                        "wacc": 0.092, "ke": 0.095, "g_term": 0.03, "exit_pe": 20.0,
+                        "exog_growth1": 0.0, "exog_growth2": 0.0, "cash_interest_rate": 0.0,
+                    }
+                },
+                "buy_prices": {
+                    "mos_prices": {"20%": 96.0, "30%": 84.0, "40%": 72.0},
+                    "return_prices": {"10%": 122.0, "12%": 103.0, "15%": 81.0},
+                    "buy_cap": 84.0, "target_return_pct": 10.0, "margin_of_safety_pct": 30.0,
+                },
+                "reverse_g": 0.082,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ledger = build_metrics_ledger(run_dir)
+    by_id = {m["id"]: m for m in ledger["metrics"]}
+
+    # 1. Conditional zero branches must be pruned completely
+    assert "exog_growth" not in by_id
+    assert "cash_interest_rate" not in by_id
+    assert all(e["from"] in by_id and e["to"] in by_id for e in ledger["edges"])
+
+    # 2. Strict DAG layer monotonicity on all solid edges (guarantees zero cycles)
+    for e in ledger["edges"]:
+        if e["kind"] == "solid":
+            assert by_id[e["from"]]["layer"] < by_id[e["to"]]["layer"], f"Bad edge layer order: {e}"
+
+    # 3. Bidirectional consistency between inputs and outputs
+    for m in ledger["metrics"]:
+        for inp in m["inputs"]:
+            assert any(o["id"] == m["id"] for o in by_id[inp["id"]]["outputs"])
+
+    # 4. Recursive assumption-dependency propagation
+    assert by_id["ke"]["depends_on_assumption"] is False
+    assert by_id["relative_val"]["depends_on_assumption"] is False
+    assert by_id["wacc"]["depends_on_assumption"] is True
+    assert "target_capital" in by_id["wacc"]["assumption_ancestors"]
+    assert by_id["buy_cap"]["depends_on_assumption"] is True
+    assert {"ebit_growth", "reinvestment_rate", "g_term", "exit_pe", "target_capital"}.issubset(
+        set(by_id["buy_cap"]["assumption_ancestors"])
+    )
+
+    # 5. Option C detail tables + observed discount-rate fact extraction
+    assert by_id["rf"]["current_value"] == "4.50%"
+    assert by_id["ebit_growth"]["detail_table"]["rows"][0][0] == "Core"
+    assert by_id["ebit_norm"]["detail_table"]["rows"][0][0] == "营业利润"
+    assert by_id["net_debt"]["detail_table"]["rows"][0][0] == "有息负债"
+
+    # 6. Markdown export includes Mermaid DAG and derivedAssump orange stroke class
+    md = render_metrics_ledger_markdown(ledger)
+    assert "```mermaid" in md
+    assert "classDef derivedAssump" in md
+    assert "buy_cap[" in md
+
+    # 7. Per-scenario LaTeX formulas & automatic DAG scenario diffs
+    assert r"\frac{" in by_id["equity_value"]["formula_latex"]
+    assert r"\begin{aligned}" in by_id["equity_value"]["scenario_calculations"]["基准"]["latex"]
+    assert by_id["ebit_growth"]["changed_in_scenario"]["悲观"] is True
+    assert by_id["ebit_growth"]["changed_in_scenario"]["乐观"] is True
+    assert by_id["rf"]["changed_in_scenario"]["悲观"] is False
+    assert any(d["id"] == "ebit_growth" for d in by_id["nopat"]["scenario_diffs"]["悲观"]["direct"])
+    assert any(d["id"] == "ebit_growth" for d in by_id["equity_value"]["scenario_diffs"]["悲观"]["assumptions"])
+
+
+
 
 
 

@@ -43,6 +43,10 @@ const state = {
   artifactProvenance: null,
   metricsLedger: null,
   metricsById: new Map(),
+  drawerTab: "detail", // detail | dag | directory
+  drawerHistory: [],
+  dagBranch: "all", // all | dcf | irr | aux
+  activeScenario: "基准", // 悲观 | 基准 | 乐观
   provRegistry: new Map(),
   provPinnedEl: null,
   mode: "preview", // preview | edit
@@ -802,6 +806,9 @@ function renderRunsList() {
 async function selectRun(runId) {
   if (state.dirty && !confirm("当前文件有未保存的修改，确认切换任务吗？")) return;
   state.dirty = false;
+  state.drawerHistory = [];
+  state.activeScenario = "基准";
+  closeMetricDrawer();
   state.currentRunId = runId;
   await refreshCurrentRun();
   connectEventStream(runId);
@@ -1077,7 +1084,78 @@ function renderArtifactBody() {
   }
 }
 
-/* Right Slide-Over Metric Lookup Drawer */
+/* Right Slide-Over Metric Lookup & Interactive DAG Drawer */
+function metricNodeClass(m) {
+  if (!m) return "";
+  const nt = m.node_type || "derived";
+  return `nt-${nt}${nt === "derived" && m.depends_on_assumption ? " dep-assumption" : ""}`;
+}
+
+function scenarioClassKey(sc) {
+  if (sc === "悲观") return "sc-bear";
+  if (sc === "乐观") return "sc-bull";
+  return "sc-base";
+}
+
+function metricValueInScenario(m, sc) {
+  if (!m) return "";
+  const sv = m.scenario_values || {};
+  return sv[sc] || m.current_value || "";
+}
+
+function renderKatexBox(tex, fallbackText, extraCls = "") {
+  const cleanTex = String(tex || "").trim();
+  if (cleanTex && typeof window !== "undefined" && window.katex) {
+    try {
+      const rendered = window.katex.renderToString(cleanTex, {
+        displayMode: true,
+        throwOnError: false,
+        strict: false,
+      });
+      return `<div class="katex-box ${extraCls}">${rendered}</div>`;
+    } catch {
+      /* fallback to plain mono box */
+    }
+  }
+  return `<div class="metric-box mono-box">${escapeHtml(fallbackText || "")}</div>`;
+}
+
+function metricTypePillsHtml(m) {
+  const nt = m.node_type || "derived";
+  if (nt === "fact") return '<span class="nt-pill fact">🟦 事实底座</span>';
+  if (nt === "assumption") return '<span class="nt-pill assumption">🟧 主观假设</span>';
+  if (m.depends_on_assumption) {
+    const cnt = (m.assumption_ancestors || []).length;
+    return `<span class="nt-pill derived">🟩 计算合成</span><span class="nt-pill dep-assump">🟠 递归依赖 ${cnt} 项假设</span>`;
+  }
+  return '<span class="nt-pill derived">🟩 纯事实计算</span>';
+}
+
+function setDrawerTab(tab, focusId = null) {
+  state.drawerTab = tab;
+  const drawer = $("#metric-drawer");
+  if (drawer) drawer.classList.toggle("wide", tab === "dag");
+  document.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.drawerTab === tab);
+  });
+  if (tab === "dag") {
+    renderMetricDag(focusId || state.drawerHistory[state.drawerHistory.length - 1] || null);
+  } else if (tab === "directory") {
+    renderMetricDirectory("");
+  } else {
+    const targetId =
+      focusId ||
+      state.drawerHistory[state.drawerHistory.length - 1] ||
+      (state.metricsById.has("buy_cap") ? "buy_cap" : (state.metricsLedger?.metrics?.[0]?.id || null));
+    if (targetId && state.metricsById.has(targetId)) {
+      if (!state.drawerHistory.length) state.drawerHistory = [targetId];
+      renderMetricDetail(targetId);
+    } else {
+      renderMetricDirectory("");
+    }
+  }
+}
+
 function openMetricDrawer(metricId = null) {
   const drawer = $("#metric-drawer");
   const backdrop = $("#metric-drawer-backdrop");
@@ -1088,10 +1166,25 @@ function openMetricDrawer(metricId = null) {
   drawer.classList.remove("hidden");
   backdrop.classList.remove("hidden");
   if (metricId && state.metricsById.has(metricId)) {
-    renderMetricDetail(metricId);
+    state.drawerHistory = [metricId];
+    setDrawerTab("detail", metricId);
   } else {
-    renderMetricDirectory("");
+    setDrawerTab("dag", state.drawerHistory[state.drawerHistory.length - 1] || null);
   }
+}
+
+function navigateMetricDetail(metricId) {
+  if (!metricId || !state.metricsById.has(metricId)) return;
+  const idx = state.drawerHistory.indexOf(metricId);
+  if (idx >= 0) {
+    state.drawerHistory = state.drawerHistory.slice(0, idx + 1);
+  } else {
+    state.drawerHistory.push(metricId);
+    if (state.drawerHistory.length > 10) state.drawerHistory = state.drawerHistory.slice(-10);
+  }
+  setDrawerTab("detail", metricId);
+  const body = $("#drawer-body");
+  if (body) body.scrollTop = 0;
 }
 
 function closeMetricDrawer() {
@@ -1106,6 +1199,244 @@ function renderMetricDetail(metricId) {
     return;
   }
   const body = $("#drawer-body");
+  const sc = state.activeScenario || "基准";
+  const scCls = scenarioClassKey(sc);
+  const scVal = metricValueInScenario(m, sc);
+  const scCalc = (m.scenario_calculations && m.scenario_calculations[sc]) || {
+    latex: "",
+    text: m.calculation || "",
+    delta_vs_base: "",
+  };
+  const hasMultiScen =
+    Boolean(m.changed_in_scenario && (m.changed_in_scenario["悲观"] || m.changed_in_scenario["乐观"])) ||
+    (m.scenarios && Object.keys(m.scenarios).length > 0);
+
+  // 1. Breadcrumb trail
+  const crumbs = state.drawerHistory.filter((id) => state.metricsById.has(id));
+  if (!crumbs.length || crumbs[crumbs.length - 1] !== metricId) crumbs.push(metricId);
+  const crumbItemsHtml = crumbs
+    .map((cid, idx) => {
+      const cm = state.metricsById.get(cid);
+      const lbl = cm ? cm.short_name || cm.name : cid;
+      if (idx === crumbs.length - 1) {
+        return `<span class="metric-crumb-cur">${escapeHtml(lbl)}</span>`;
+      }
+      return `<button class="metric-crumb-btn" data-crumb-id="${escapeHtml(cid)}" type="button">${escapeHtml(lbl)}</button><span class="metric-crumb-sep">›</span>`;
+    })
+    .join("");
+
+  const backBtnHtml =
+    crumbs.length > 1
+      ? `<button id="btn-metric-back" class="btn btn-ghost btn-xs" type="button">← 上一步</button>`
+      : "";
+
+  const breadcrumbHtml = `
+    <div class="metric-breadcrumb-bar">
+      <div class="metric-breadcrumbs">${backBtnHtml}${crumbItemsHtml}</div>
+      <button id="btn-locate-in-dag" class="btn btn-ghost btn-xs" type="button" title="在计算链全景图中高亮此节点">🕸️ 全景定位</button>
+    </div>
+  `;
+
+  // 2. Interactive 3-Scenario Tabs (Way A: switch active scenario cleanly)
+  let scenTabsHtml = "";
+  if (hasMultiScen) {
+    const tabBtns = ["悲观", "基准", "乐观"]
+      .map((sk) => {
+        const kCls = scenarioClassKey(sk);
+        const active = sk === sc ? " active" : "";
+        const valDisplay = (m.scenarios && m.scenarios[sk]) || metricValueInScenario(m, sk);
+        return `
+          <button class="metric-scen-tab ${kCls}${active}" data-select-scenario="${sk}" type="button">
+            <div class="metric-scen-k">${sk}情景${sk === sc ? " ●" : ""}</div>
+            <div class="metric-scen-v">${escapeHtml(valDisplay)}</div>
+          </button>
+        `;
+      })
+      .join("");
+    scenTabsHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">切换情景（点击切换下方 LaTeX 推导与变动来源）</div>
+        <div class="metric-scen-tabs">${tabBtns}</div>
+      </div>
+    `;
+  }
+
+  // 3. Scenario Diff Panel (when viewing 悲观 or 乐观: explicitly list what changed vs 基准)
+  let scenDiffHtml = "";
+  if (sc !== "基准") {
+    const diffInfo = (m.scenario_diffs && m.scenario_diffs[sc]) || {
+      direct: [],
+      assumptions: [],
+      unchanged_direct: [],
+    };
+    const isSelfChanged = Boolean(m.changed_in_scenario && m.changed_in_scenario[sc]);
+
+    if (m.node_type === "assumption") {
+      const bVal = metricValueInScenario(m, "基准");
+      scenDiffHtml = `
+        <div class="sc-diff-panel ${scCls}">
+          <div class="sc-diff-head">${sc}情景相对基准的假设调整</div>
+          <div class="sc-diff-list">
+            <div class="sc-diff-row" style="cursor:default;">
+              <span class="sc-diff-name">${escapeHtml(m.short_name || m.name)}（底层主观假设）</span>
+              <span class="sc-diff-vals">
+                <span class="sc-diff-base">${escapeHtml(bVal)}</span>
+                <span class="sc-diff-arrow">→</span>
+                <span class="sc-diff-new">${escapeHtml(scVal)}</span>
+              </span>
+            </div>
+          </div>
+          ${!isSelfChanged ? '<div class="sc-diff-unchanged">该假设在当前情景与基准一致，未作调整。</div>' : ""}
+        </div>
+      `;
+    } else if (m.node_type === "derived") {
+      const directHtml = diffInfo.direct.length
+        ? `
+          <div>
+            <div class="sc-diff-sub">直接上游指标变动（${diffInfo.direct.length} 项）</div>
+            <div class="sc-diff-list">
+              ${diffInfo.direct
+                .map(
+                  (d) => `
+                <button class="sc-diff-row" data-jump-metric="${escapeHtml(d.id)}" type="button">
+                  <span class="sc-diff-name">${escapeHtml(d.short_name)}</span>
+                  <span class="sc-diff-vals">
+                    <span class="sc-diff-base">${escapeHtml(d.base_val)}</span>
+                    <span class="sc-diff-arrow">→</span>
+                    <span class="sc-diff-new">${escapeHtml(d.sc_val)}</span>
+                  </span>
+                </button>`
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+        : "";
+
+      const assumpHtml = diffInfo.assumptions.length
+        ? `
+          <div>
+            <div class="sc-diff-sub">追根溯源：底层主观假设变动（${diffInfo.assumptions.length} 项 · 点击直达）</div>
+            <div class="sc-diff-list">
+              ${diffInfo.assumptions
+                .map(
+                  (d) => `
+                <button class="sc-diff-row" data-jump-metric="${escapeHtml(d.id)}" type="button">
+                  <span class="sc-diff-name">🟧 ${escapeHtml(d.short_name)}</span>
+                  <span class="sc-diff-vals">
+                    <span class="sc-diff-base">${escapeHtml(d.base_val)}</span>
+                    <span class="sc-diff-arrow">→</span>
+                    <span class="sc-diff-new">${escapeHtml(d.sc_val)}</span>
+                  </span>
+                </button>`
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+        : "";
+
+      const unchangedHtml = diffInfo.unchanged_direct.length
+        ? `<div class="sc-diff-unchanged">未变动的直接上游：${escapeHtml(diffInfo.unchanged_direct.join("、"))}</div>`
+        : "";
+
+      const emptyNote =
+        !directHtml && !assumpHtml
+          ? `<div class="sc-diff-unchanged">该指标的所有上游在「${sc}」与「基准」情景下均保持一致。</div>`
+          : "";
+
+      scenDiffHtml = `
+        <div class="sc-diff-panel ${scCls}">
+          <div class="sc-diff-head">🔍 为什么「${sc}」不同于「基准」？（变动指标清单）</div>
+          ${directHtml}
+          ${assumpHtml}
+          ${emptyNote}
+          ${unchangedHtml}
+        </div>
+      `;
+    }
+  }
+
+  // 4. Upstream Inputs & Iterative Couplings (showing values in active scenario)
+  const allUpstream = [
+    ...(m.inputs || []).map((r) => ({ ...r, coupling: false })),
+    ...(m.couplings || []).map((r) => ({ ...r, coupling: true })),
+  ].filter((r) => state.metricsById.has(r.id));
+
+  let upstreamHtml = "";
+  if (allUpstream.length) {
+    const cards = allUpstream
+      .map((r) => {
+        const pm = state.metricsById.get(r.id);
+        const cls = `${metricNodeClass(pm)}${r.coupling ? " coupling" : ""}`;
+        const pVal = metricValueInScenario(pm, sc);
+        const pChanged = sc !== "基准" && pm.changed_in_scenario && pm.changed_in_scenario[sc];
+        const chgTag = pChanged
+          ? `<span class="dag-chg-tag ${sc === "悲观" ? "bear" : "bull"}">Δ变动</span>`
+          : "";
+        const roleTag = r.coupling ? `虚线迭代耦合 · ${r.role || "反馈"}` : (r.role || "上游输入");
+        return `
+          <button class="dag-io-card ${cls}" data-jump-metric="${escapeHtml(pm.id)}" type="button">
+            <div class="dag-io-left">
+              <span class="dag-io-role">${escapeHtml(roleTag)}</span>
+              <span class="dag-io-name">${escapeHtml(pm.short_name || pm.name)}</span>
+            </div>
+            <div class="dag-io-right">
+              ${chgTag}
+              <span class="dag-io-val">${escapeHtml(pVal)}</span>
+              <span class="dag-io-arrow">→</span>
+            </div>
+          </button>
+        `;
+      })
+      .join("");
+    upstreamHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">由以下指标算出（${sc}情景上游 · 点击继续下钻）</div>
+        <div class="dag-io-list">${cards}</div>
+      </div>
+    `;
+  }
+
+  // 5. Recursive Assumption Ancestors Warning Box
+  let assumpWarnHtml = "";
+  if (m.node_type === "derived" && m.depends_on_assumption && (m.assumption_ancestors || []).length) {
+    const chips = m.assumption_ancestors
+      .map((aid) => state.metricsById.get(aid))
+      .filter(Boolean)
+      .map(
+        (am) =>
+          `<button class="dag-chip nt-assumption" data-jump-metric="${escapeHtml(am.id)}" type="button">${escapeHtml(am.short_name || am.name)} · ${escapeHtml(metricValueInScenario(am, sc))}</button>`
+      )
+      .join("");
+    assumpWarnHtml = `
+      <div class="assump-warn-box">
+        <div class="assump-warn-title">🟠 递归依赖的主观假设（共 ${m.assumption_ancestors.length} 项，橙框标识 · 点击直达）</div>
+        <div class="dag-chip-row">${chips}</div>
+      </div>
+    `;
+  }
+
+  // 6. Option C Nested Detail Table (B0 segments / Normalization / Bridge)
+  let detailTableHtml = "";
+  const dt = m.detail_table;
+  if (dt && dt.headers && dt.rows && dt.rows.length) {
+    detailTableHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">下钻明细 · ${escapeHtml(dt.title || "明细表")}（${escapeHtml(dt.source || "")}）</div>
+        <div class="metric-detail-tbl-wrap">
+          <table class="metric-detail-tbl">
+            <thead><tr>${dt.headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>
+            <tbody>
+              ${dt.rows.map((row) => `<tr>${row.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  // 7. Timeline & Rationale
   let timelineHtml = "";
   if (m.timeline && m.timeline.length) {
     timelineHtml = `
@@ -1121,20 +1452,6 @@ function renderMetricDetail(metricId) {
     `;
   }
 
-  let scenHtml = "";
-  if (m.scenarios && Object.keys(m.scenarios).length) {
-    scenHtml = `
-      <div class="metric-section">
-        <div class="metric-section-label">三情景对比</div>
-        <div class="metric-scen-grid">
-          <div class="metric-scen-item"><div class="metric-scen-k">悲观</div><div class="metric-scen-v">${escapeHtml(m.scenarios["悲观"] || "N/A")}</div></div>
-          <div class="metric-scen-item base"><div class="metric-scen-k">基准</div><div class="metric-scen-v">${escapeHtml(m.scenarios["基准"] || "N/A")}</div></div>
-          <div class="metric-scen-item"><div class="metric-scen-k">乐观</div><div class="metric-scen-v">${escapeHtml(m.scenarios["乐观"] || "N/A")}</div></div>
-        </div>
-      </div>
-    `;
-  }
-
   let ratHtml = "";
   if (m.rationale) {
     ratHtml = `
@@ -1145,41 +1462,381 @@ function renderMetricDetail(metricId) {
     `;
   }
 
+  // 8. Downstream Outputs
+  const outs = (m.outputs || []).filter((r) => state.metricsById.has(r.id));
+  let downstreamHtml = "";
+  if (outs.length) {
+    const outChips = outs
+      .map((r) => {
+        const cm = state.metricsById.get(r.id);
+        return `<button class="dag-chip ${metricNodeClass(cm)}" data-jump-metric="${escapeHtml(cm.id)}" type="button">${escapeHtml(cm.short_name || cm.name)} →</button>`;
+      })
+      .join("");
+    downstreamHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">参与计算了哪些指标（下游影响 · 点击顺流跳转）</div>
+        <div class="dag-chip-row">${outChips}</div>
+      </div>
+    `;
+  }
+
   const linkHtml = m.url
     ? ` · <a class="prov-pop-link" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer">打开原始来源 ↗</a>`
     : "";
 
+  const deltaBadgeHtml =
+    sc !== "基准" && scCalc.delta_vs_base
+      ? `<span class="sc-delta-badge ${sc === "悲观" ? "bear" : "bull"}">${escapeHtml(scCalc.delta_vs_base)}</span>`
+      : "";
+
   body.innerHTML = `
-    <div>
-      <span class="metric-card-cat">${escapeHtml(m.category)}</span>
+    ${breadcrumbHtml}
+    <div class="metric-hero ${metricNodeClass(m)}">
+      <div class="metric-badge-row">
+        <span class="metric-card-cat">${escapeHtml(m.category)}</span>
+        ${metricTypePillsHtml(m)}
+      </div>
       <h3 class="metric-card-name">${escapeHtml(m.name)}</h3>
-      <span class="metric-card-val">${escapeHtml(m.current_value)}</span>
+      <div>
+        <span class="metric-card-val">${escapeHtml(scVal)}</span>
+        ${deltaBadgeHtml}
+      </div>
     </div>
+    ${scenTabsHtml}
+    <div class="metric-section">
+      <div class="metric-section-label">计算公式</div>
+      ${renderKatexBox(m.formula_latex, m.formula)}
+    </div>
+    <div class="metric-section">
+      <div class="metric-section-label">本次公司具体计算（${sc}情景）${deltaBadgeHtml}</div>
+      ${renderKatexBox(scCalc.latex, scCalc.text || m.calculation, `calc-box ${scCls}`)}
+    </div>
+    ${scenDiffHtml}
+    ${upstreamHtml}
+    ${assumpWarnHtml}
     <div class="metric-section">
       <div class="metric-section-label">指标定义</div>
       <div class="metric-box">${escapeHtml(m.definition)}</div>
     </div>
-    <div class="metric-section">
-      <div class="metric-section-label">计算公式</div>
-      <div class="metric-box mono-box">${escapeHtml(m.formula)}</div>
-    </div>
-    <div class="metric-section">
-      <div class="metric-section-label">本次公司具体计算</div>
-      <div class="metric-box mono-box">${escapeHtml(m.calculation)}</div>
-    </div>
+    ${detailTableHtml}
     ${timelineHtml}
-    ${scenHtml}
     ${ratHtml}
+    ${downstreamHtml}
     <div class="metric-section">
       <div class="metric-section-label">数据出处</div>
       <div class="metric-box">${escapeHtml(m.source || "本次估值流水线")}${linkHtml}</div>
     </div>
-    <div>
-      <button id="btn-drawer-back-dir" class="btn btn-secondary btn-sm btn-block" type="button">← 浏览全部金融指标查询表</button>
+  `;
+
+  body.querySelectorAll("[data-select-scenario]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeScenario = btn.dataset.selectScenario;
+      renderMetricDetail(metricId);
+    });
+  });
+  body.querySelectorAll("[data-jump-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => navigateMetricDetail(btn.dataset.jumpMetric));
+  });
+  body.querySelectorAll("[data-crumb-id]").forEach((btn) => {
+    btn.addEventListener("click", () => navigateMetricDetail(btn.dataset.crumbId));
+  });
+  const backBtn = $("#btn-metric-back");
+  if (backBtn) {
+    backBtn.addEventListener("click", () => {
+      if (state.drawerHistory.length > 1) {
+        state.drawerHistory.pop();
+        setDrawerTab("detail", state.drawerHistory[state.drawerHistory.length - 1]);
+      }
+    });
+  }
+  const locateBtn = $("#btn-locate-in-dag");
+  if (locateBtn) {
+    locateBtn.addEventListener("click", () => setDrawerTab("dag", m.id));
+  }
+}
+
+function getVisibleDagSubset(branch) {
+  const allMetrics = (state.metricsLedger && state.metricsLedger.metrics) || [];
+  const allEdges = (state.metricsLedger && state.metricsLedger.edges) || [];
+  if (branch === "all") {
+    return { metrics: allMetrics, edges: allEdges };
+  }
+  const rootsByBranch = {
+    dcf: ["margin_of_safety", "equity_value", "buy_cap"],
+    irr: ["irr", "buy_cap"],
+    aux: ["reverse_dcf", "equity_bond", "relative_val"],
+  };
+  const seeds = (rootsByBranch[branch] || []).filter((id) => state.metricsById.has(id));
+  const keep = new Set(seeds);
+  const queue = [...seeds];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const e of allEdges) {
+      if (e.to === cur && !keep.has(e.from)) {
+        if (branch === "irr" && cur === "buy_cap" && e.from === "margin_of_safety") continue;
+        if (branch === "dcf" && cur === "buy_cap" && e.from === "irr") continue;
+        keep.add(e.from);
+        queue.push(e.from);
+      }
+    }
+  }
+  return {
+    metrics: allMetrics.filter((m) => keep.has(m.id)),
+    edges: allEdges.filter((e) => keep.has(e.from) && keep.has(e.to)),
+  };
+}
+
+function renderMetricDag(focusId = null) {
+  const body = $("#drawer-body");
+  if (!state.metricsLedger || !(state.metricsLedger.metrics || []).length) {
+    body.innerHTML = '<div class="empty-hint">暂无指标计算链数据</div>';
+    return;
+  }
+  const sc = state.activeScenario || "基准";
+  const { metrics, edges } = getVisibleDagSubset(state.dagBranch);
+  const layerLabels = state.metricsLedger.layer_labels || [];
+
+  // Group nodes by layer (collapse empty layers automatically)
+  const byLayer = new Map();
+  for (const m of metrics) {
+    const l = Number(m.layer || 0);
+    if (!byLayer.has(l)) byLayer.set(l, []);
+    byLayer.get(l).push(m);
+  }
+  const sortedLayers = [...byLayer.keys()].sort((a, b) => a - b);
+
+  const filterButtons = [
+    { key: "all", label: "全部计算链" },
+    { key: "dcf", label: "DCF 内在价值链" },
+    { key: "irr", label: "股东回报 IRR 链" },
+    { key: "aux", label: "反向与辅助校验" },
+  ]
+    .map(
+      (b) =>
+        `<button class="dag-filter-btn ${state.dagBranch === b.key ? "active" : ""}" data-dag-branch="${b.key}" type="button">${b.label}</button>`
+    )
+    .join("");
+
+  const scenButtons = ["悲观", "基准", "乐观"]
+    .map((sk) => {
+      const kCls = scenarioClassKey(sk);
+      const act = sk === sc ? " active" : "";
+      return `<button class="dag-scen-btn ${kCls}${act}" data-dag-scenario="${sk}" type="button">${sk}</button>`;
+    })
+    .join("");
+
+  const renderNode = (m) => {
+    const valInSc = metricValueInScenario(m, sc);
+    const baseVal = metricValueInScenario(m, "基准");
+    const isChanged = sc !== "基准" && Boolean(m.changed_in_scenario && m.changed_in_scenario[sc]);
+    const chgCls = isChanged ? (sc === "悲观" ? " sc-changed-bear" : " sc-changed-bull") : "";
+    const isCur = focusId && m.id === focusId ? " dag-current" : "";
+    const assumpTag =
+      m.node_type === "derived" && m.depends_on_assumption
+        ? `<span class="dag-assump-tag">含${(m.assumption_ancestors || []).length}假设</span>`
+        : "";
+    const chgTag = isChanged
+      ? `<span class="dag-chg-tag ${sc === "悲观" ? "bear" : "bull"}">Δ变动</span>`
+      : "";
+    const detTag = m.detail_table ? '<span class="dag-detail-tag">▾明细</span>' : "";
+    const metaRow = assumpTag || chgTag || detTag ? `<div class="dag-node-meta">${assumpTag}${chgTag}${detTag}</div>` : "";
+    const tipDiff = isChanged ? `（基准 ${baseVal} → ${sc} ${valInSc}）` : `（${valInSc}）`;
+    return `
+      <button class="dag-node ${metricNodeClass(m)}${chgCls}${isCur}" data-dag-node="${escapeHtml(m.id)}" type="button" title="${escapeHtml(m.name)}${escapeHtml(tipDiff)} — 悬停看上下游血缘，点击查看计算详情">
+        <span class="dag-node-name">${escapeHtml(m.short_name || m.name)}</span>
+        <span class="dag-node-val">${escapeHtml(valInSc)}</span>
+        ${metaRow}
+      </button>
+    `;
+  };
+
+  const colsHtml = sortedLayers
+    .map((layerIdx) => {
+      const items = byLayer.get(layerIdx) || [];
+      let nodesHtml = "";
+      if (layerIdx === 0) {
+        const facts = items.filter((m) => m.node_type === "fact");
+        const assumps = items.filter((m) => m.node_type === "assumption");
+        nodesHtml = facts.map(renderNode).join("");
+        if (assumps.length) {
+          nodesHtml += `<div class="dag-sub-divider">主观假设 (${assumps.length})</div>` + assumps.map(renderNode).join("");
+        }
+      } else {
+        nodesHtml = items.map(renderNode).join("");
+      }
+      const colTitle = layerLabels[layerIdx] || `Layer ${layerIdx}`;
+      return `
+        <div class="dag-col" data-dag-layer="${layerIdx}">
+          <div class="dag-col-head">${escapeHtml(colTitle)}</div>
+          ${nodesHtml}
+        </div>
+      `;
+    })
+    .join("");
+
+  body.innerHTML = `
+    <div class="dag-toolbar">
+      <div class="dag-filter-group">${filterButtons}</div>
+      <div class="dag-scen-seg" role="group" aria-label="切换情景">${scenButtons}</div>
+      <div class="dag-legend">
+        <span class="dag-legend-item"><i class="dag-swatch fact"></i>事实底座</span>
+        <span class="dag-legend-item"><i class="dag-swatch assumption"></i>主观假设</span>
+        <span class="dag-legend-item"><i class="dag-swatch derived-pure"></i>纯事实计算</span>
+        <span class="dag-legend-item"><i class="dag-swatch derived-assump"></i>含假设依赖(递归橙框)</span>
+        ${sc !== "基准" ? `<span class="dag-legend-item"><span class="dag-chg-tag ${sc === "悲观" ? "bear" : "bull"}">Δ变动</span>相对基准变化</span>` : ""}
+      </div>
+    </div>
+    <div id="dag-viewport" class="dag-viewport">
+      <div id="dag-canvas" class="dag-canvas">
+        <svg id="dag-svg" class="dag-svg"></svg>
+        ${colsHtml}
+      </div>
     </div>
   `;
-  const backBtn = $("#btn-drawer-back-dir");
-  if (backBtn) backBtn.addEventListener("click", () => renderMetricDirectory(""));
+
+  // Bind branch filters & global scenario toggle
+  body.querySelectorAll("[data-dag-branch]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.dagBranch = btn.dataset.dagBranch;
+      renderMetricDag(focusId);
+    });
+  });
+  body.querySelectorAll("[data-dag-scenario]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeScenario = btn.dataset.dagScenario;
+      renderMetricDag(focusId);
+    });
+  });
+
+  // Build adjacency for hover lineage highlighting
+  const inAdj = new Map();
+  const outAdj = new Map();
+  for (const e of edges) {
+    if (!inAdj.has(e.to)) inAdj.set(e.to, []);
+    inAdj.get(e.to).push(e.from);
+    if (!outAdj.has(e.from)) outAdj.set(e.from, []);
+    outAdj.get(e.from).push(e.to);
+  }
+
+  function collectReachable(startId, adj) {
+    const res = new Set();
+    const q = [startId];
+    while (q.length) {
+      const cur = q.shift();
+      for (const nxt of adj.get(cur) || []) {
+        if (!res.has(nxt) && nxt !== startId) {
+          res.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+    return res;
+  }
+
+  function drawEdges() {
+    const canvas = $("#dag-canvas");
+    const svg = $("#dag-svg");
+    if (!canvas || !svg) return;
+    const cRect = canvas.getBoundingClientRect();
+    if (cRect.width < 10 || cRect.height < 10) return;
+
+    const w = Math.ceil(canvas.scrollWidth);
+    const h = Math.ceil(canvas.scrollHeight);
+    svg.style.width = `${w}px`;
+    svg.style.height = `${h}px`;
+    svg.setAttribute("width", String(w));
+    svg.setAttribute("height", String(h));
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    const pos = new Map();
+    canvas.querySelectorAll("[data-dag-node]").forEach((el) => {
+      const r = el.getBoundingClientRect();
+      pos.set(el.dataset.dagNode, {
+        x: r.left - cRect.left,
+        y: r.top - cRect.top,
+        w: r.width,
+        h: r.height,
+      });
+    });
+
+    const paths = edges
+      .map((e) => {
+        const a = pos.get(e.from);
+        const b = pos.get(e.to);
+        if (!a || !b) return "";
+        const x1 = a.x + a.w;
+        const y1 = a.y + a.h / 2;
+        const x2 = b.x;
+        const y2 = b.y + b.h / 2;
+        const dx = Math.max(24, Math.abs(x2 - x1) * 0.45);
+        const d =
+          e.kind === "dashed" && x2 <= x1
+            ? `M ${a.x + a.w / 2} ${a.y} C ${a.x + a.w / 2} ${Math.min(a.y, b.y) - 34}, ${b.x + b.w / 2} ${Math.min(a.y, b.y) - 34}, ${b.x + b.w / 2} ${b.y}`
+            : `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+        const fromNode = state.metricsById.get(e.from);
+        const isAssumpEdge =
+          fromNode && (fromNode.node_type === "assumption" || fromNode.depends_on_assumption)
+            ? " assump-edge"
+            : "";
+        return `<path class="dag-edge ${e.kind === "dashed" ? "dashed" : ""}${isAssumpEdge}" data-from="${escapeHtml(e.from)}" data-to="${escapeHtml(e.to)}" d="${d}" />`;
+      })
+      .join("");
+    svg.innerHTML = paths;
+  }
+
+  requestAnimationFrame(() => {
+    drawEdges();
+    if (focusId) {
+      const targetEl = body.querySelector(`[data-dag-node="${CSS.escape(focusId)}"]`);
+      if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", inline: "center", block: "center" });
+    }
+  });
+  // Re-sync after drawer width transition finishes or layout changes
+  setTimeout(drawEdges, 230);
+  const canvasEl = $("#dag-canvas");
+  if (canvasEl && typeof ResizeObserver !== "undefined") {
+    if (state._dagResizeObs) state._dagResizeObs.disconnect();
+    state._dagResizeObs = new ResizeObserver(() => drawEdges());
+    state._dagResizeObs.observe(canvasEl);
+  }
+
+  // Hover lineage highlighting + Click to open detail
+  const nodeEls = body.querySelectorAll("[data-dag-node]");
+  const clearHighlight = () => {
+    nodeEls.forEach((el) => el.classList.remove("dag-focus", "dag-ancestor", "dag-descendant", "dag-dim"));
+    body.querySelectorAll(".dag-edge").forEach((el) => el.classList.remove("dag-ancestor", "dag-descendant", "dag-dim"));
+  };
+
+  nodeEls.forEach((el) => {
+    el.addEventListener("mouseenter", () => {
+      const id = el.dataset.dagNode;
+      const anc = collectReachable(id, inAdj);
+      const desc = collectReachable(id, outAdj);
+      nodeEls.forEach((n) => {
+        const nid = n.dataset.dagNode;
+        n.classList.remove("dag-focus", "dag-ancestor", "dag-descendant", "dag-dim");
+        if (nid === id) n.classList.add("dag-focus");
+        else if (anc.has(nid)) n.classList.add("dag-ancestor");
+        else if (desc.has(nid)) n.classList.add("dag-descendant");
+        else n.classList.add("dag-dim");
+      });
+      body.querySelectorAll(".dag-edge").forEach((p) => {
+        const f = p.dataset.from;
+        const t = p.dataset.to;
+        p.classList.remove("dag-ancestor", "dag-descendant", "dag-dim");
+        if ((anc.has(f) || f === id) && (anc.has(t) || t === id) && t !== f && (t === id || anc.has(t))) {
+          p.classList.add("dag-ancestor");
+        } else if ((desc.has(t) || t === id) && (desc.has(f) || f === id) && (f === id || desc.has(f))) {
+          p.classList.add("dag-descendant");
+        } else {
+          p.classList.add("dag-dim");
+        }
+      });
+    });
+    el.addEventListener("mouseleave", clearHighlight);
+    el.addEventListener("click", () => navigateMetricDetail(el.dataset.dagNode));
+  });
 }
 
 function renderMetricDirectory(filterText = "") {
@@ -1188,7 +1845,7 @@ function renderMetricDirectory(filterText = "") {
   const q = filterText.trim().toLowerCase();
   const filtered = q
     ? all.filter((m) =>
-        `${m.name} ${m.category} ${(m.aliases || []).join(" ")} ${m.definition}`.toLowerCase().includes(q)
+        `${m.name} ${m.short_name || ""} ${m.category} ${(m.aliases || []).join(" ")} ${m.definition}`.toLowerCase().includes(q)
       )
     : all;
 
@@ -1204,13 +1861,24 @@ function renderMetricDirectory(filterText = "") {
       <div class="metric-dir-group">
         <div class="metric-dir-group-title">${escapeHtml(cat)}（${items.length}）</div>
         ${items
-          .map(
-            (m) => `
-          <button class="metric-dir-item" data-open-metric="${escapeHtml(m.id)}" type="button">
-            <span class="metric-dir-name">${escapeHtml(m.name)}</span>
-            <span class="metric-dir-val">${escapeHtml(m.current_value)}</span>
-          </button>`
-          )
+          .map((m) => {
+            const inCnt = (m.inputs || []).length;
+            const outCnt = (m.outputs || []).length;
+            const depTag =
+              m.node_type === "derived" && m.depends_on_assumption
+                ? ` · 🟠含${(m.assumption_ancestors || []).length}项假设`
+                : "";
+            const ntLabel =
+              m.node_type === "fact" ? "事实" : m.node_type === "assumption" ? "假设" : "计算";
+            return `
+              <button class="metric-dir-item ${metricNodeClass(m)}" data-open-metric="${escapeHtml(m.id)}" type="button">
+                <div>
+                  <div class="metric-dir-name">${escapeHtml(m.name)}</div>
+                  <div class="metric-dir-meta">${ntLabel} · 上游 ${inCnt} / 下游 ${outCnt}${depTag}</div>
+                </div>
+                <span class="metric-dir-val">${escapeHtml(m.current_value)}</span>
+              </button>`;
+          })
           .join("")}
       </div>
     `;
@@ -1231,7 +1899,7 @@ function renderMetricDirectory(filterText = "") {
     }
   }
   body.querySelectorAll("[data-open-metric]").forEach((btn) => {
-    btn.addEventListener("click", () => renderMetricDetail(btn.dataset.openMetric));
+    btn.addEventListener("click", () => navigateMetricDetail(btn.dataset.openMetric));
   });
 }
 
@@ -1716,7 +2384,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   $("#btn-open-metrics-drawer").addEventListener("click", () => openMetricDrawer(null));
-  $("#btn-drawer-all").addEventListener("click", () => renderMetricDirectory(""));
+  document.querySelectorAll("[data-drawer-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => setDrawerTab(btn.dataset.drawerTab));
+  });
   $("#btn-drawer-close").addEventListener("click", closeMetricDrawer);
   $("#metric-drawer-backdrop").addEventListener("click", closeMetricDrawer);
   $("#btn-drawer-download").addEventListener("click", () => {

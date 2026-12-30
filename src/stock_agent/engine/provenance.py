@@ -53,6 +53,15 @@ def normalize_facts_payload(raw: dict[str, Any] | None) -> dict[str, Any]:
     if eq_adj is None:
         eq_adj = -float(net_debt_total) + non_op
 
+    def _pct_key(k: Any) -> str:
+        ks = str(k).strip()
+        if ks.endswith("%"):
+            return ks
+        try:
+            return f"{float(ks):g}%"
+        except Exception:
+            return ks
+
     scens_out: dict[str, Any] = {}
     for name, sc in raw_scens.items():
         if not isinstance(sc, dict):
@@ -61,6 +70,25 @@ def normalize_facts_payload(raw: dict[str, Any] | None) -> dict[str, Any]:
         sh = sc.get("sh") or {}
         p = sc.get("params") or {}
         rows = sh.get("rows") or []
+        d_yearly = d.get("yearly") or []
+        y1_ebit = d_yearly[0].get("ebit") if d_yearly else None
+        y10_ebit = d_yearly[-1].get("ebit") if d_yearly else None
+        y1_fcff = d_yearly[0].get("fcff") if d_yearly else None
+        y10_fcff = d_yearly[-1].get("fcff") if d_yearly else None
+        ri_term = d.get("ri_term")
+        g_t = p.get("g_term")
+        tax_r = p.get("tax_rate")
+        wacc_v = p.get("wacc")
+        y11_fcff = (
+            float(y10_ebit) * (1.0 + float(g_t)) * (1.0 - float(tax_r)) * (1.0 - float(ri_term))
+            if (y10_ebit is not None and g_t is not None and tax_r is not None and ri_term is not None)
+            else None
+        )
+        tv10 = (
+            y11_fcff / (float(wacc_v) - float(g_t))
+            if (y11_fcff is not None and wacc_v is not None and g_t is not None and float(wacc_v) > float(g_t))
+            else None
+        )
         scens_out[name] = {
             "per_share": d.get("per_share"),
             "current_mos": sc.get("current_mos"),
@@ -68,15 +96,37 @@ def normalize_facts_payload(raw: dict[str, Any] | None) -> dict[str, Any]:
             "pv_tv": d.get("pv_tv"),
             "tv_share": d.get("tv_share"),
             "ev": d.get("ev"),
+            "eq0": d.get("eq0"),
             "eq_val": d.get("eq_val"),
+            "div_deduction_total": d.get("div_deduction_total"),
+            "ri_term": ri_term,
+            "y1_ebit": y1_ebit,
+            "y10_ebit": y10_ebit,
+            "y1_fcff": y1_fcff,
+            "y10_fcff": y10_fcff,
+            "y11_fcff": y11_fcff,
+            "tv10": tv10,
             "irr": sh.get("irr"),
             "term_price": sh.get("term_price"),
             "eps10": rows[-1].get("eps") if rows else None,
             "cum_dps": sh.get("cum_dps"),
             "net_share_shrink_end": sh.get("net_share_shrink_end"),
-            "wacc": p.get("wacc"),
+            "buy_prices_by_return": {_pct_key(k): v for k, v in (sh.get("buy_prices_by_return") or {}).items()},
+            "g1": p.get("g1"),
+            "g2": p.get("g2"),
+            "ri1": p.get("ri1"),
+            "ri2": p.get("ri2"),
+            "roiic1": p.get("roiic1"),
+            "roiic2": p.get("roiic2"),
+            "roiic_term": p.get("roiic_term"),
+            "tax_rate": tax_r,
+            "payout_ratio": p.get("payout_ratio"),
+            "sbc_dilution_rate": p.get("sbc_dilution_rate"),
+            "marginal_debt_rate": p.get("marginal_debt_rate"),
+            "target_debt_to_ebit": p.get("target_debt_to_ebit"),
+            "wacc": wacc_v,
             "ke": p.get("ke"),
-            "g_term": p.get("g_term"),
+            "g_term": g_t,
             "exit_pe": p.get("exit_pe"),
             "exog_growth1": p.get("exog_growth1", 0.0),
             "exog_growth2": p.get("exog_growth2", 0.0),
@@ -111,15 +161,6 @@ def normalize_facts_payload(raw: dict[str, Any] | None) -> dict[str, Any]:
         }
         for i, (r, drow) in enumerate(zip(base_sh.get("rows") or [], base_dcf.get("yearly") or []))
     ]
-
-    def _pct_key(k: Any) -> str:
-        ks = str(k).strip()
-        if ks.endswith("%"):
-            return ks
-        try:
-            return f"{float(ks):g}%"
-        except Exception:
-            return ks
 
     mos_raw = raw.get("mos_prices") or {}
     ret_raw = base_sh.get("buy_prices_by_return") or {}
