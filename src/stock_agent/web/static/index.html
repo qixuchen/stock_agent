@@ -78,6 +78,7 @@
           <div class="ws-actions">
             <button id="btn-primary-action" class="btn btn-primary">运行 1A → 1D（至检查点 1）</button>
             <button id="btn-cancel-run" class="btn btn-danger hidden">停止运行</button>
+            <button id="btn-toggle-log-pane" class="btn btn-ghost" type="button" title="隐藏或显示右侧运行日志与隔离规则面板">隐藏日志栏</button>
             <button id="btn-refresh" class="btn btn-ghost" title="刷新状态">刷新</button>
           </div>
         </header>
@@ -148,6 +149,7 @@
               <div class="toolbar-left">
                 <span id="current-artifact-name" class="mono strong">01a_core.md</span>
                 <span id="current-artifact-status" class="badge badge-muted">未生成</span>
+                <span id="provenance-count-badge" class="badge badge-prov hidden" title="将鼠标移到带彩色虚线的数字上即可查看来源或计算公式，点击可固定浮窗"></span>
                 <span id="current-artifact-isolation" class="badge badge-lock hidden" title="1C 与 阶段 2 严禁读取此文件，防止当前股价影响盲测假设">🔒 1C/阶段2严格隔离</span>
                 <span id="unsaved-indicator" class="unsaved-tag hidden">● 未保存</span>
               </div>
@@ -156,6 +158,7 @@
                   <button id="btn-mode-preview" class="seg-btn active" type="button">预览</button>
                   <button id="btn-mode-edit" class="seg-btn" type="button">编辑</button>
                 </div>
+                <button id="btn-open-metrics-drawer" class="btn btn-ghost btn-sm" type="button" title="打开右侧金融指标查询表">📖 指标查询表</button>
                 <button id="btn-save-artifact" class="btn btn-primary btn-sm hidden" type="button">保存</button>
                 <button id="btn-run-model" class="btn btn-accent btn-sm hidden" type="button">▶ 运行 03_model.py</button>
                 <button id="btn-rerun-stage" class="btn btn-secondary btn-sm" type="button">重跑此阶段</button>
@@ -179,16 +182,19 @@
           </section>
 
           <!-- Right: Live Event Console & Isolation Info -->
-          <aside class="log-pane">
+          <aside id="log-pane" class="log-pane">
             <div class="log-head">
               <span>实时执行日志</span>
-              <button id="btn-clear-logs" class="btn btn-ghost btn-xs" type="button">清屏</button>
+              <div class="log-head-actions">
+                <button id="btn-clear-logs" class="btn btn-ghost btn-xs" type="button">清屏</button>
+                <button id="btn-collapse-log-pane" class="btn btn-ghost btn-xs" type="button" title="收起右侧栏">收起</button>
+              </div>
             </div>
             <div id="log-stream" class="log-stream">
               <div class="log-empty">选择阶段运行后，这里会实时显示工具调用（SEC EDGAR / FRED / yfinance / Python 复算与建模）和模型进度。</div>
             </div>
-            <div class="isolation-card">
-              <div class="iso-title">🔒 信息隔离规则</div>
+            <details class="isolation-card" open>
+              <summary class="iso-title">🔒 信息隔离规则</summary>
               <ul>
                 <li><strong>1A</strong>：仅查法定文件，不查股价与同业</li>
                 <li><strong>1B</strong>：历史/利率写 <code>01b_history.md</code>，股价写 <code>01_market.md</code></li>
@@ -196,7 +202,7 @@
                 <li><strong>3</strong>：强制运行 <code>03_model.py</code> 后才允许写估值表</li>
                 <li><strong>4</strong>：零检索零重算，仅基于 4 份产物汇总报告</li>
               </ul>
-            </div>
+            </details>
           </aside>
         </div>
       </div>
@@ -301,6 +307,38 @@
       </form>
     </div>
   </div>
+
+  <!-- Floating Data Provenance Popover -->
+  <div id="prov-popover" class="prov-popover hidden" role="tooltip">
+    <div class="prov-pop-head">
+      <span id="prov-pop-badge" class="prov-kind-badge"></span>
+      <span id="prov-pop-title" class="prov-pop-title"></span>
+      <button id="prov-pop-close" class="prov-pop-close hidden" type="button" title="取消固定">&times;</button>
+    </div>
+    <div id="prov-pop-formula" class="prov-pop-formula"></div>
+    <div id="prov-pop-source" class="prov-pop-source"></div>
+    <div id="prov-pop-foot" class="prov-pop-foot">
+      <span id="prov-pop-pin-hint" class="muted">点击数字可固定浮窗</span>
+      <a id="prov-pop-link" class="prov-pop-link hidden" target="_blank" rel="noopener noreferrer">打开原始来源 ↗</a>
+    </div>
+  </div>
+
+  <!-- Right Slide-Over Financial Metrics Lookup Drawer -->
+  <div id="metric-drawer-backdrop" class="drawer-backdrop hidden"></div>
+  <aside id="metric-drawer" class="metric-drawer hidden" aria-label="金融指标查询表">
+    <div class="drawer-head">
+      <div class="drawer-title-row">
+        <span class="drawer-title">📖 金融指标查询表</span>
+        <span id="drawer-ticker-badge" class="badge badge-muted"></span>
+      </div>
+      <div class="drawer-head-actions">
+        <button id="btn-drawer-all" class="btn btn-ghost btn-xs" type="button">全部指标</button>
+        <button id="btn-drawer-download" class="btn btn-ghost btn-xs" type="button" title="下载完整指标查询表 Markdown">下载 .md</button>
+        <button id="btn-drawer-close" class="drawer-close" type="button" title="关闭 (Esc)">&times;</button>
+      </div>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
 
   <!-- Toast -->
   <div id="toast" class="toast hidden"></div>

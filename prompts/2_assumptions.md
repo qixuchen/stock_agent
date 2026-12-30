@@ -109,3 +109,4 @@ D 高增长：
 
 # 输出要求
 必须调用 `write_stage_artifact` 将完整结果写入 `02_assumptions.md`。
+**网页悬停溯源标注**：对核心基准假设数字（前/后 5 年 EBIT 增速、WACC、Ke、永续 g、永续 ROIIC、第 10 年 PE、现金收益率）建议附带标准脚注 `[^a1]` 并在文末写明计算/锚定公式（格式：`[^a1]: [假设] Ke = 5.04% + 1.132×4.62% = 10.27% | 来源：01_data.md FRED DGS10 & Damodaran ERP`），便于 Web 端悬停查看推导过程。

@@ -396,6 +396,27 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
     eps_identity_rhs = (1.0 + ni_cagr_10) / (1.0 - avg_sh_shrink_10) - 1.0
     eps_identity_err = abs(eps_cagr_10 - eps_identity_rhs) if np.isfinite(eps_cagr_10) else 0.0
 
+    # 10-year total return attribution (Earnings Growth + Share Shrink + Multiple Change + Dividends)
+    cum_buyback_total = float(sum(r["buyback"] for r in rows))
+    cum_div_total = float(sum(r["div"] for r in rows))
+    pe0 = (cfg.current_price / eps0) if (eps0 > 0) else float("nan")
+    multiple_cagr_10 = (
+        float((p.exit_pe / pe0) ** (1.0 / 10.0) - 1.0)
+        if (np.isfinite(pe0) and pe0 > 0 and p.exit_pe > 0)
+        else float("nan")
+    )
+    horizon_yrs = max(1e-6, 10.0 - s)
+    price_cagr_10 = (
+        float((term_price / cfg.current_price) ** (1.0 / horizon_yrs) - 1.0)
+        if (term_price > 0 and cfg.current_price > 0)
+        else float("nan")
+    )
+    div_irr_contrib = (
+        float(irr - price_cagr_10)
+        if (np.isfinite(irr) and np.isfinite(price_cagr_10))
+        else float("nan")
+    )
+
     return {
         "rows": rows,
         "term_price": term_price,
@@ -411,6 +432,12 @@ def _compute_shareholder_route_a(cfg: RouteAConfig, p: ScenarioParamsA) -> dict[
         "div_cagr": div_cagr,
         "avg_div_yield": avg_div_yield,
         "cum_dps": cum_dps,
+        "cum_buyback_total": cum_buyback_total,
+        "cum_div_total": cum_div_total,
+        "pe0": pe0,
+        "multiple_cagr_10": multiple_cagr_10,
+        "price_cagr_10": price_cagr_10,
+        "div_irr_contrib": div_irr_contrib,
         "net_share_shrink_end": end_sh_shrink_10,
         "net_share_shrink_avg": avg_sh_shrink_10,
         "eps_identity_err": eps_identity_err,
@@ -461,31 +488,84 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
     except Exception as exc:
         reverse_note = f"无解：{exc}"
 
-    # Equity-Bond method (current, Year 5, Year 10 pretax EPS / current price)
+    # Equity-Bond method (current, Year 5, Year 10 pretax EPS / current price + AAA spread & bond-equiv value)
     pretax0 = cfg.pretax0 if cfg.pretax0 is not None else (cfg.ni0 / (1.0 - base_p.tax_rate))
-    eb_cur = (pretax0 / cfg.shares0) / cfg.current_price if pretax0 > 0 else float("nan")
-    eb_y5 = base_res["sh"]["rows"][4]["pretax_ps"] / cfg.current_price
-    eb_y10 = base_res["sh"]["rows"][9]["pretax_ps"] / cfg.current_price
+    pt_ps_cur = pretax0 / cfg.shares0 if pretax0 > 0 else float("nan")
+    pt_ps_y5 = base_res["sh"]["rows"][4]["pretax_ps"]
+    pt_ps_y10 = base_res["sh"]["rows"][9]["pretax_ps"]
+    eb_cur = pt_ps_cur / cfg.current_price if (np.isfinite(pt_ps_cur) and pt_ps_cur > 0) else float("nan")
+    eb_y5 = pt_ps_y5 / cfg.current_price
+    eb_y10 = pt_ps_y10 / cfg.current_price
+    aaa = cfg.aaa_bond_yield
 
-    # Relative valuation
+    def _eb_row(period: str, pt_ps: float, yld: float) -> dict[str, Any]:
+        spread = (yld - aaa) if (aaa is not None and np.isfinite(yld)) else None
+        bond_eq = (pt_ps / aaa) if (aaa is not None and aaa > 0 and np.isfinite(pt_ps) and pt_ps > 0) else None
+        return {
+            "period": period,
+            "pretax_ps": pt_ps,
+            "yield": yld,
+            "spread_vs_aaa": spread,
+            "bond_equiv_value": bond_eq,
+        }
+
+    # Relative valuation (with full intermediate EV, bridge adjustment, and vs-price %)
     rel_results: list[dict[str, Any]] = []
     for label, (mult, ps_metric) in cfg.relative_multiples.items():
         if mult is None or ps_metric is None:
-            rel_results.append({"label": label, "multiple": None, "metric": ps_metric, "implied_ps": None})
+            rel_results.append(
+                {
+                    "label": label,
+                    "kind": "per_share",
+                    "multiple": None,
+                    "metric": ps_metric,
+                    "implied_ev": None,
+                    "bridge_adj": None,
+                    "implied_ps": None,
+                    "vs_price_pct": None,
+                }
+            )
         else:
-            rel_results.append({"label": label, "multiple": mult, "metric": ps_metric, "implied_ps": mult * ps_metric})
+            imp_ps = mult * ps_metric
+            rel_results.append(
+                {
+                    "label": label,
+                    "kind": "per_share",
+                    "multiple": mult,
+                    "metric": ps_metric,
+                    "implied_ev": None,
+                    "bridge_adj": None,
+                    "implied_ps": imp_ps,
+                    "vs_price_pct": (imp_ps / cfg.current_price - 1.0) if cfg.current_price > 0 else None,
+                }
+            )
     for label, (mult, tot_metric) in cfg.ev_relative_multiples.items():
         if mult is None or tot_metric is None:
-            rel_results.append({"label": label, "multiple": None, "metric": None, "implied_ps": None})
+            rel_results.append(
+                {
+                    "label": label,
+                    "kind": "ev",
+                    "multiple": None,
+                    "metric": None,
+                    "implied_ev": None,
+                    "bridge_adj": None,
+                    "implied_ps": None,
+                    "vs_price_pct": None,
+                }
+            )
         else:
             ev_imp = mult * tot_metric
             ps_imp = (ev_imp + cfg.bridge.equity_adjustment) / cfg.shares0
             rel_results.append(
                 {
                     "label": label,
+                    "kind": "ev",
                     "multiple": mult,
-                    "metric": tot_metric / cfg.shares0,
+                    "metric": tot_metric,
+                    "implied_ev": ev_imp,
+                    "bridge_adj": cfg.bridge.equity_adjustment,
                     "implied_ps": ps_imp,
+                    "vs_price_pct": (ps_imp / cfg.current_price - 1.0) if cfg.current_price > 0 else None,
                 }
             )
 
@@ -589,7 +669,17 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
         "reverse_g": reverse_g,
         "reverse_check_ps": reverse_check_ps,
         "reverse_note": reverse_note,
-        "equity_bond": {"current": eb_cur, "y5": eb_y5, "y10": eb_y10, "aaa": cfg.aaa_bond_yield},
+        "equity_bond": {
+            "current": eb_cur,
+            "y5": eb_y5,
+            "y10": eb_y10,
+            "aaa": cfg.aaa_bond_yield,
+            "rows": [
+                _eb_row("当前（正常化起点）", pt_ps_cur, eb_cur),
+                _eb_row("第 5 年（基准预测）", pt_ps_y5, eb_y5),
+                _eb_row("第 10 年（基准预测）", pt_ps_y10, eb_y10),
+            ],
+        },
         "relative": rel_results,
         "sensitivity": {
             "wacc_grid": wacc_grid,
@@ -625,6 +715,8 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
         scens_out[name] = {
             "per_share": _clean(sc["dcf"]["per_share"]),
             "current_mos": _clean(sc["current_mos"]),
+            "pv_fcff": _clean(sc["dcf"]["pv_fcff"]),
+            "pv_tv": _clean(sc["dcf"]["pv_tv"]),
             "tv_share": _clean(sc["dcf"]["tv_share"]),
             "ev": _clean(sc["dcf"]["ev"]),
             "eq_val": _clean(sc["dcf"]["eq_val"]),
@@ -643,6 +735,39 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
         }
 
     base_sh = res["scenarios"][cfg.base_scenario_key]["sh"]
+    base_dcf = res["scenarios"][cfg.base_scenario_key]["dcf"]
+    base_yearly_out = [
+        {
+            "k": int(r["k"]),
+            "ebit": _clean(r["ebit"]),
+            "interest": _clean(r["interest"]),
+            "interest_income": _clean(r.get("interest_income", 0.0)),
+            "pretax": _clean(r["pretax"]),
+            "tax": _clean(r["tax"]),
+            "ni": _clean(r["ni"]),
+            "core_cf": _clean(r["core_cf"]),
+            "reinv": _clean(r["reinv"]),
+            "div": _clean(r["div"]),
+            "buyback": _clean(r["buyback"]),
+            "issue": _clean(r["issue"]),
+            "sh_start": _clean(r["sh_start"]),
+            "sh_end": _clean(r["sh_end"]),
+            "avg_sh": _clean(r["avg_sh"]),
+            "eps": _clean(r["eps"]),
+            "dps": _clean(r["dps"]),
+            "exec_price": _clean(r["exec_price"]),
+            "dcf_pv": _clean(drow["pv"]),
+        }
+        for r, drow in zip(base_sh["rows"], base_dcf["yearly"])
+    ]
+    sens = res.get("sensitivity") or {}
+    sens_out = {
+        "wacc_grid": [_clean(x) for x in sens.get("wacc_grid", [])],
+        "g1_grid": [_clean(x) for x in sens.get("g1_grid", [])],
+        "gt_grid": [_clean(x) for x in sens.get("gt_grid", [])],
+        "wacc_x_g1": [[_clean(v) for v in row] for row in sens.get("wacc_x_g1", [])],
+        "wacc_x_gt": [[_clean(v) for v in row] for row in sens.get("wacc_x_gt", [])],
+    }
     payload = {
         "route": "A",
         "company": cfg.company,
@@ -664,6 +789,8 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
             "equity_adjustment": _clean(cfg.bridge.equity_adjustment),
         },
         "scenarios": scens_out,
+        "base_yearly_rows": base_yearly_out,
+        "sensitivity": sens_out,
         "buy_prices": {
             "mos_prices": {f"{k:g}%": _clean(v) for k, v in res["mos_prices"].items()},
             "return_prices": {f"{k:g}%": _clean(v) for k, v in base_sh["buy_prices_by_return"].items()},
@@ -764,20 +891,50 @@ def format_route_a_markdown(res: dict[str, Any]) -> str:
     )
     lines.append("")
 
-    # 5. Reverse valuation & auxiliary verification
+    # 5. Reverse valuation & auxiliary verification (detailed breakdown for Stage 4)
     lines.append("## 5. 反向估值与辅助验证")
     lines.append("|项目|结果|")
     lines.append("|---|---:|")
     rev_str = fpct(res["reverse_g"], 2) if res["reverse_g"] is not None else f"无解（{res['reverse_note']}）"
     lines.append(f"|反向估值：10年统一营业利润增长率 g|{rev_str}|")
     lines.append(f"|反向估值代回每股价值|{fnum(res['reverse_check_ps'],2)}（当前价 {fnum(cfg.current_price,2)}）|")
+    lines.append("")
+
+    # 5.1 Shareholder return attribution (base)
+    bsh = base["sh"]
+    lines.append("### 5.1 股东回报模型 10 年归因拆解（基准情景）")
+    lines.append("|归因维度|数值|说明|")
+    lines.append("|---|---:|---|")
+    lines.append(f"|10年累计回购总额 / 分红总额|{fnum(bsh['cum_buyback_total'],1)} / {fnum(bsh['cum_div_total'],1)}|百万{cfg.currency}；股本由 {fnum(cfg.shares0,1)}m 缩至 {fnum(bsh['rows'][-1]['sh_end'],1)}m|")
+    lines.append(f"|净利润 10 年年化增速|{fpct(bsh['ni_cagr_10'],2)}|盈利总额内生增长贡献|")
+    lines.append(f"|净股本缩减年化贡献|{fpct(bsh['eps_cagr_10'] - bsh['ni_cagr_10'],2)}|年均净缩股 {fpct(bsh['net_share_shrink_end'],2)}（EPS CAGR = {fpct(bsh['eps_cagr_10'],2)}）|")
+    lines.append(f"|估值倍数变化年化贡献|{fpct(bsh['multiple_cagr_10'],2)}|起始隐含 PE {fnum(bsh['pe0'],1)}x → 第10年退出 PE {base['params'].exit_pe:.1f}x|")
+    lines.append(f"|股息回报年化贡献|{fpct(bsh['div_irr_contrib'],2)}|10年累计每股分红 {fnum(bsh['cum_dps'],2)}（现价总 IRR = {fpct(bsh['irr'],2)}）|")
+    lines.append("")
+
+    # 5.2 Equity-Bond table
     eb = res["equity_bond"]
-    lines.append(
-        f"|股权债券法（当前 / 第5年 / 第10年税前收益率）|{fpct(eb['current'],2)} / {fpct(eb['y5'],2)} / {fpct(eb['y10'],2)}（优质债 {fpct(eb['aaa'],2)}）|"
-    )
+    lines.append(f"### 5.2 股权债券法明细（对比长期优质公司债 {fpct(eb['aaa'],2)}）")
+    lines.append("|时点|每股税前利润|税前盈利收益率（÷现价）|对比优质债利差|等效债券资本化价值（÷AAA）|")
+    lines.append("|---|---:|---:|---:|---:|")
+    for er in eb.get("rows", []):
+        sp_str = f"{er['spread_vs_aaa']*100:+.2f}%" if er["spread_vs_aaa"] is not None else "N/A"
+        lines.append(
+            f"|{er['period']}|{fnum(er['pretax_ps'],2)}|{fpct(er['yield'],2)}|{sp_str}|{fnum(er['bond_equiv_value'],2)}|"
+        )
+    lines.append("")
+
+    # 5.3 Relative valuation table
+    lines.append("### 5.3 相对估值法明细（历史与同业中位数）")
+    lines.append("|估值维度|目标基数|参考倍数|隐含企业价值 EV|股权桥接调整|隐含每股价值|相对现价|")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for rel in res["relative"]:
         mult_s = f"{rel['multiple']:.2f}x" if rel["multiple"] is not None else "N/A"
-        lines.append(f"|相对估值：{rel['label']}（{mult_s}）|{fnum(rel['implied_ps'],2)}|")
+        base_s = fnum(rel["metric"], 1) if rel.get("kind") == "ev" else fnum(rel["metric"], 2)
+        ev_s = fnum(rel.get("implied_ev"), 1) if rel.get("implied_ev") is not None else "—"
+        br_s = f"{rel['bridge_adj']:+,.1f}" if rel.get("bridge_adj") is not None else "—"
+        vs_s = f"{rel['vs_price_pct']*100:+.1f}%" if rel.get("vs_price_pct") is not None else "N/A"
+        lines.append(f"|{rel['label']}|{base_s}|{mult_s}|{ev_s}|{br_s}|{fnum(rel['implied_ps'],2)}|{vs_s}|")
     lines.append("")
 
     # 6. Sensitivity tables

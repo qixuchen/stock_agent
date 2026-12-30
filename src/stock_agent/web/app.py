@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 
 from stock_agent.data.fred import FREDClient
 from stock_agent.data.sec_edgar import SECEdgarClient
+from stock_agent.engine.metrics_ledger import build_metrics_ledger, render_metrics_ledger_markdown
 from stock_agent.engine.orchestrator import PipelineOrchestrator
+from stock_agent.engine.provenance import build_artifact_provenance
 from stock_agent.engine.stages import MCD_OVERRIDE_EXAMPLE, STAGE_ORDER, STAGES
 
 
@@ -158,6 +160,29 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
         orch.store.delete_run(run_id)
         return {"deleted": run_id}
 
+    @app.get("/api/runs/{run_id}/metrics")
+    async def get_run_metrics(run_id: str) -> dict[str, Any]:
+        try:
+            orch.store.get_state(run_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        ledger = build_metrics_ledger(orch.store.run_dir(run_id))
+        return ledger
+
+    @app.get("/api/runs/{run_id}/metrics/download")
+    async def download_run_metrics(run_id: str) -> PlainTextResponse:
+        try:
+            orch.store.get_state(run_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+        ledger = build_metrics_ledger(orch.store.run_dir(run_id))
+        md = render_metrics_ledger_markdown(ledger)
+        ticker = ledger.get("ticker", "stock")
+        return PlainTextResponse(
+            content=md,
+            headers={"Content-Disposition": f'attachment; filename="{ticker}_metrics_glossary.md"'},
+        )
+
     @app.get("/api/runs/{run_id}/artifacts/{filename}")
     async def get_artifact(run_id: str, filename: str) -> dict[str, Any]:
         try:
@@ -166,7 +191,12 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc))
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail=f"Artifact '{filename}' not found")
-        return {"filename": filename, "content": content}
+        provenance = build_artifact_provenance(
+            orch.store.run_dir(run_id),
+            filename,
+            cache_dir=orch.settings.cache_dir,
+        )
+        return {"filename": filename, "content": content, "provenance": provenance}
 
     @app.get("/api/runs/{run_id}/artifacts/{filename}/download")
     async def download_artifact(run_id: str, filename: str) -> PlainTextResponse:

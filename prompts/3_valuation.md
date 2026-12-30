@@ -11,7 +11,7 @@
 
 # 规则
 - 必须编写并实际运行代码，调用 `write_and_run_model` 保存为完整可复现的 `03_model.py` 并运行。禁止心算或估填。
-  - **强制要求（系统自动校验）**：路线 A **必须**在 `03_model.py` 中导入并**实际调用**内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`，通过 `res = run_route_a(cfg)` 生成全部结果及 `03_facts.json`（只 import 不调用、或手写替代 DCF/股东回报函数将被系统直接拦截拒绝！）。若 `02_assumptions.md` 明确拆出了前/后 5 年非再投资增长率（提价/加盟驱动）或现金/短投收益率，请分别传入 `ScenarioParamsA` 的 `exog_growth1` / `exog_growth2` 与 `cash_interest_rate` 参数。
+  - **强制要求（系统自动校验）**：路线 A **必须**在 `03_model.py` 中导入并**实际调用**内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`，通过 `res = run_route_a(cfg)` 生成全部结果及 `03_facts.json`（只 import 不调用、或手写替代 DCF/股东回报函数将被系统直接拦截拒绝！）。`run_route_a(cfg)` 已自动按标准结构写出 `03_facts.json`，**严禁**在 `03_model.py` 中手动 `json.dump(res, ...)` 覆盖 `03_facts.json`。若 `02_assumptions.md` 明确拆出了前/后 5 年非再投资增长率（提价/加盟驱动）或现金/短投收益率，请分别传入 `ScenarioParamsA` 的 `exog_growth1` / `exog_growth2` 与 `cash_interest_rate` 参数。
   - 路线 B/C/D 优先复用 `valuation_core` 中的 `run_route_b_fcfe` / `run_route_c_affo` / `run_route_d_growth` / `linear_midyear_prices` / `solve_irr`。
   - **严禁覆盖销毁 `03_model.py`**：临时排查或单点复核请调用 `run_python_scratch`，不得用简短的校验片段覆盖已经跑通的完整 `03_model.py`。
   没有代码执行工具时，立即停止并只说明这一点。

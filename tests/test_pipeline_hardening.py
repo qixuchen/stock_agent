@@ -387,3 +387,380 @@ def test_web_search_query_simplification_and_blind_result_scrubbing() -> None:
     assert "CapEx guidance" in safe[0]["title"]
 
 
+def test_provenance_builder_generates_exact_formulas_from_03_facts(tmp_path: Path) -> None:
+    from stock_agent.engine.provenance import build_artifact_provenance, build_route_a_provenance
+
+    facts = {
+        "route": "A",
+        "company": "Alphabet Inc.",
+        "ticker": "GOOG",
+        "currency": "USD",
+        "start_date": "2026-09-30",
+        "price_date": "2026-12-28",
+        "s": 0.243836,
+        "current_price": 285.76,
+        "shares0": 12324.0,
+        "ebit0": 159076.0,
+        "base_scenario_key": "基准",
+        "bridge": {
+            "cash_and_marketable": 265098.0,
+            "total_debt": 129823.0,
+            "net_debt_total": -135275.0,
+            "non_operating_assets": 135230.0,
+        },
+        "scenarios": {
+            "基准": {
+                "per_share": 297.74,
+                "current_mos": 0.0402,
+                "pv_fcff": 1211092.4,
+                "pv_tv": 2102939.0,
+                "tv_share": 0.6346,
+                "ev": 3314031.4,
+                "eq_val": 3669343.6,
+                "irr": 0.1418,
+                "term_price": 995.87,
+                "eps10": 41.49,
+                "cum_dps": 26.03,
+                "net_share_shrink_end": 0.0297,
+                "wacc": 0.101,
+                "ke": 0.104,
+                "g_term": 0.038,
+                "exit_pe": 24.0,
+            }
+        },
+        "buy_prices": {
+            "mos_prices": {"20%": 238.19, "30%": 208.42, "40%": 178.64},
+            "return_prices": {"10%": 408.31, "12%": 343.63, "15%": 267.01},
+            "buy_cap": 208.42,
+            "target_return_pct": 10.0,
+            "margin_of_safety_pct": 30.0,
+        },
+        "reverse_g": 0.1149,
+    }
+    entries = build_route_a_provenance(facts)
+    by_id = {e["id"]: e for e in entries}
+
+    assert "buy_cap" in by_id
+    assert "$208.42" in by_id["buy_cap"]["tokens"]
+    assert "min(" in by_id["buy_cap"]["formula"]
+    assert "dcf_ps_基准" in by_id
+    assert "$297.74" in by_id["dcf_ps_基准"]["tokens"]
+    assert "1,211,092.4" in by_id["dcf_ps_基准"]["formula"]
+    assert "irr_基准" in by_id
+    assert "14.18%" in by_id["irr_基准"]["tokens"]
+    assert "ret_price_10%" in by_id
+    assert "$408.31" in by_id["ret_price_10%"]["tokens"]
+    assert "reverse_g" in by_id
+    assert "11.49%" in by_id["reverse_g"]["tokens"]
+    assert by_id["current_price"]["url"] == "https://finance.yahoo.com/quote/GOOG"
+
+    # Verify build_artifact_provenance scopes entries properly per artifact
+    (tmp_path / "03_facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    p_report = build_artifact_provenance(tmp_path, "04_report.md")
+    assert len(p_report["auto_entries"]) >= len(entries)
+    p_mkt = build_artifact_provenance(tmp_path, "01_market.md")
+    assert [e["id"] for e in p_mkt["auto_entries"]] == ["current_price"]
+
+
+def test_v2_xbrl_and_yearly_sensitivity_provenance(tmp_path: Path) -> None:
+    from stock_agent.engine.provenance import (
+        build_artifact_provenance,
+        build_xbrl_cell_provenance,
+        build_yearly_and_sensitivity_provenance,
+    )
+
+    # 1. Test offline XBRL cell provenance on synthetic cache
+    edgar_dir = tmp_path / "cache" / "edgar"
+    edgar_dir.mkdir(parents=True)
+    (edgar_dir / "company_tickers.json").write_text(
+        json.dumps({"0": {"cik_str": 1652044, "ticker": "GOOG", "title": "Alphabet Inc."}}),
+        encoding="utf-8",
+    )
+    (edgar_dir / "submissions_0001652044.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "accessionNumber": ["0001652044-26-000018"],
+                        "primaryDocument": ["goog-20251231.htm"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (edgar_dir / "facts_0001652044.json").write_text(
+        json.dumps(
+            {
+                "facts": {
+                    "us-gaap": {
+                        "Revenues": {
+                            "units": {
+                                "USD": [
+                                    {
+                                        "start": "2025-01-01",
+                                        "end": "2025-12-31",
+                                        "val": 402_836_000_000,
+                                        "form": "10-K",
+                                        "filed": "2026-02-05",
+                                        "accn": "0001652044-26-000018",
+                                    }
+                                ]
+                            }
+                        },
+                        "NetCashProvidedByUsedInOperatingActivities": {
+                            "units": {
+                                "USD": [
+                                    {
+                                        "start": "2025-01-01",
+                                        "end": "2025-12-31",
+                                        "val": 164_713_000_000,
+                                        "form": "10-K",
+                                        "filed": "2026-02-05",
+                                        "accn": "0001652044-26-000018",
+                                    }
+                                ]
+                            }
+                        },
+                        "PaymentsToAcquirePropertyPlantAndEquipment": {
+                            "units": {
+                                "USD": [
+                                    {
+                                        "start": "2025-01-01",
+                                        "end": "2025-12-31",
+                                        "val": 91_447_000_000,
+                                        "form": "10-K",
+                                        "filed": "2026-02-05",
+                                        "accn": "0001652044-26-000018",
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    xcells = build_xbrl_cell_provenance("GOOG", tmp_path / "cache")
+    assert "revenue|2025" in xcells
+    assert xcells["revenue|2025"]["kind"] == "fact"
+    assert "goog-20251231.htm" in xcells["revenue|2025"]["url"]
+    assert "fcf|2025" in xcells
+    assert xcells["fcf|2025"]["kind"] == "calc"
+    assert "73,266.0" in xcells["fcf|2025"]["formula"]
+
+    # 2. Test structured yearly + sensitivity provenance from run_route_a export
+    base = ScenarioParamsA(
+        name="基准", g1=0.12, g2=0.07, ri1=0.30, ri2=0.22,
+        roiic1=0.30, roiic2=0.27, roiic_term=0.25,
+        tax_rate=0.19, payout_ratio=0.10, sbc_dilution_rate=0.005,
+        existing_debt_rate=0.0244, marginal_debt_rate=0.058,
+        target_debt_to_ebit=0.60, ke=0.104, wacc=0.101, g_term=0.038, exit_pe=24.0,
+    )
+    bear = ScenarioParamsA(**{**base.__dict__, "name": "悲观", "g1": 0.08, "g2": 0.05, "g_term": 0.025, "exit_pe": 18.0})
+    bull = ScenarioParamsA(**{**base.__dict__, "name": "乐观", "g1": 0.16, "g2": 0.10, "g_term": 0.04, "exit_pe": 28.0})
+    cfg = RouteAConfig(
+        company="Alphabet", ticker="GOOG", currency="USD",
+        start_date=date(2026, 9, 30), price_date=date(2026, 12, 28),
+        current_price=285.76, ebit0=159_076.0, ni0=135_000.0, pretax0=165_000.0, shares0=12_324.0,
+        bridge=BridgeItems(cash_and_marketable=265_098.0, total_debt=129_823.0, non_operating_assets=135_230.0),
+        scenarios={"悲观": bear, "基准": base, "乐观": bull},
+    )
+    from stock_agent.engine.valuation_core import export_route_a_facts
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(json.dumps({"ticker": "GOOG"}), encoding="utf-8")
+    res = run_route_a(cfg)
+    facts_payload = export_route_a_facts(res, run_dir / "03_facts.json")
+    assert len(facts_payload["base_yearly_rows"]) == 10
+    assert len(facts_payload["sensitivity"]["wacc_x_g1"]) == 5
+
+    ycells, scells = build_yearly_and_sensitivity_provenance(facts_payload, run_dir)
+    assert "1|ni" in ycells and "10|eps" in ycells and "5|dcf" in ycells
+    assert len(scells) >= 20
+
+    full_prov = build_artifact_provenance(run_dir, "04_report.md", cache_dir=tmp_path / "cache")
+    assert "revenue|2025" in full_prov["xbrl_cells"]
+    assert "10|eps" in full_prov["yearly_cells"]
+    assert len(full_prov["sens_cells"]) >= 20
+
+    # 3. Verify 02_assumptions.md parsing & no 20.0% collision from 19.95% IRR
+    (run_dir / "02_assumptions.md").write_text(
+        "STATUS: OK\n"
+        "## B0. 分部增长与营业利润汇总（基准情景）\n"
+        "|分部|起点TTM收入|前5年收入CAGR|第5年预测收入|第5年营业利润率|第5年预测EBIT|\n"
+        "|---|---:|---:|---:|---:|---:|\n"
+        "|Google Cloud|93,169|22.0%|251,809|35.0%|88,133|\n\n"
+        "## B. 参数表\n"
+        "|参数|历史参考|悲观|基准|乐观|推导依据|\n"
+        "|---|---|---:|---:|---:|---|\n"
+        "|前5年营业利润增长率|Cloud增35.8%|9.0%|15.5%|20.0%|由B0分部加总反推|\n"
+        "|有效税率|TTM 18.1%|16.5%|18.0%|20.0%|接近TTM中性取值|\n"
+        "|WACC / Ke|Rf 5.04%, ERP 4.62%|9.9%/10.2%|10.1%/10.4%|10.3%/10.6%|CAPM 4%目标债权|\n",
+        encoding="utf-8",
+    )
+    full_prov2 = build_artifact_provenance(run_dir, "04_report.md", cache_dir=tmp_path / "cache")
+    amap = full_prov2["assumptions_map"]
+    assert "ebit_growth" in amap and "Google Cloud" in amap["ebit_growth"]["b0_summary"]
+    assert "tax_rate" in amap and amap["tax_rate"]["base"] == "18.0%"
+    assert "wacc_ke" in amap and "CAPM" in amap["wacc_ke"]["rationale"]
+    # Confirm IRR 19.95% does NOT generate a colliding 20.0% token
+    for e in full_prov2["auto_entries"]:
+        if e["id"].startswith("irr_"):
+            assert "20.0%" not in e["tokens"]
+    # Confirm prose-level Stage 2 assumptions (15.5%, WACC 10.1%, g_term 3.8%, 24.0x) are available for Section 6 hover
+    prose_by_id = {e["id"]: e for e in full_prov2["auto_entries"]}
+    assert "assump_prose_g1" in prose_by_id and "15.5%" in prose_by_id["assump_prose_g1"]["tokens"]
+    assert "Google Cloud" in prose_by_id["assump_prose_g1"]["formula"]
+    assert "assump_prose_wacc" in prose_by_id and "10.1%" in prose_by_id["assump_prose_wacc"]["tokens"]
+    assert "assump_prose_exit_pe" in prose_by_id and "24.0x" in prose_by_id["assump_prose_exit_pe"]["tokens"]
+
+
+def test_metrics_ledger_builds_all_core_metrics_and_markdown(tmp_path: Path) -> None:
+    from stock_agent.engine.metrics_ledger import build_metrics_ledger, render_metrics_ledger_markdown
+
+    run_dir = tmp_path / "20261230_GOOG"
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(
+        json.dumps({"company": "Google", "ticker": "GOOG"}), encoding="utf-8"
+    )
+    (run_dir / "02_assumptions.md").write_text(
+        "STATUS: OK\n"
+        "## B0. 分部增长与营业利润汇总\n"
+        "|分部|起点TTM收入|前5年收入CAGR|第5年预测收入|第5年营业利润率|第5年预测EBIT|\n"
+        "|---|---:|---:|---:|---:|---:|\n"
+        "|Google Cloud|93,169|25.0%|284,286|38.0%|108,029|\n\n"
+        "## B. 参数表\n"
+        "|参数|历史参考|悲观|基准|乐观|推导依据|\n"
+        "|---|---|---:|---:|---:|---|\n"
+        "|前5年营业利润增长率|分部表|9.0%|15.5%|20.0%|B0分部加总|\n"
+        "|后5年营业利润增长率|成熟收敛|5.0%|8.0%|11.0%|Cloud收敛|\n"
+        "|前5年再投资率|69.2%|32%|30%|28%|数据中心投入|\n"
+        "|后5年再投资率|同上|25%|20%|18%|利用率提升|\n"
+        "|ROIIC（前5年/后5年/永续）|ROIC 37%|15%/12%/15%|30%/28%/25%|40%/40%/30%|护城河支持|\n",
+        encoding="utf-8",
+    )
+    (run_dir / "03_facts.json").write_text(
+        json.dumps(
+            {
+                "currency": "USD",
+                "ticker": "GOOG",
+                "start_date": "2026-09-30",
+                "price_date": "2026-12-28",
+                "s": 0.2438,
+                "current_price": 285.76,
+                "shares0": 12324.0,
+                "ebit0": 159076.0,
+                "base_scenario_key": "基准",
+                "bridge": {"cash_and_marketable": 265098.0, "total_debt": 129823.0, "net_debt_total": -135275.0, "non_operating_assets": 135230.0, "equity_adjustment": 270505.0},
+                "scenarios": {
+                    "悲观": {"per_share": 178.10, "wacc": 0.103, "ke": 0.106, "g_term": 0.025, "exit_pe": 18.0, "irr": 0.0607, "tv_share": 0.548, "current_mos": -0.604, "ev": 1873833.0, "eq_val": 2194947.0, "net_share_shrink_end": 0.032},
+                    "基准": {"per_share": 297.74, "wacc": 0.101, "ke": 0.104, "g_term": 0.038, "exit_pe": 24.0, "irr": 0.1418, "tv_share": 0.635, "current_mos": 0.040, "ev": 3314031.4, "eq_val": 3669343.6, "eps10": 41.49, "term_price": 995.87, "cum_dps": 26.03, "net_share_shrink_end": 0.0297},
+                    "乐观": {"per_share": 427.81, "wacc": 0.099, "ke": 0.102, "g_term": 0.040, "exit_pe": 28.0, "irr": 0.1995, "tv_share": 0.678, "current_mos": 0.332, "ev": 4881044.0, "eq_val": 5272287.0, "net_share_shrink_end": 0.0275},
+                },
+                "buy_prices": {
+                    "mos_prices": {"20%": 238.19, "30%": 208.42, "40%": 178.64},
+                    "return_prices": {"10%": 408.31, "12%": 343.63, "15%": 267.01},
+                    "buy_cap": 208.42,
+                    "target_return_pct": 10.0,
+                    "margin_of_safety_pct": 30.0,
+                },
+                "reverse_g": 0.1149,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ledger = build_metrics_ledger(run_dir)
+    by_id = {m["id"]: m for m in ledger["metrics"]}
+    assert len(by_id) >= 24
+    assert by_id["wacc"]["current_value"] == "10.10%"
+    assert by_id["terminal_reinvestment"]["current_value"] == "15.2%"
+    assert len(by_id["reinvestment_rate"]["timeline"]) == 4
+    assert "Google Cloud" in by_id["ebit_growth"]["calculation"]
+    assert by_id["buy_cap"]["current_value"] == "$208.42"
+
+    md = render_metrics_ledger_markdown(ledger)
+    assert "# Google（GOOG）估值金融指标查询表" in md
+    assert "永续再投资率" in md
+    assert "WACC" in md
+
+
+def test_metrics_ledger_normalizes_legacy_raw_route_a_facts(tmp_path: Path):
+    """Legacy runs where 03_model.py dumped raw run_route_a(cfg) must still populate all ledger metrics."""
+    from stock_agent.engine.metrics_ledger import build_metrics_ledger
+
+    run_dir = tmp_path / "run_legacy_msft"
+    run_dir.mkdir()
+    (run_dir / "state.json").write_text(json.dumps({"ticker": "MSFT", "company": "Microsoft"}), encoding="utf-8")
+    (run_dir / "03_facts.json").write_text(
+        json.dumps(
+            {
+                "config": {
+                    "company": "Microsoft",
+                    "ticker": "MSFT",
+                    "currency": "USD",
+                    "start_date": "2026-09-30",
+                    "price_date": "2026-12-28",
+                    "current_price": 450.0,
+                    "ebit0": 165000.0,
+                    "ni0": 125000.0,
+                    "shares0": 7446.0,
+                    "base_scenario_key": "基准",
+                    "target_return_pct": 10.0,
+                    "margin_of_safety_pct": 30.0,
+                    "bridge": {
+                        "cash_and_marketable": 64509.0,
+                        "total_debt": 106454.0,
+                        "preferred_stock": 0.0,
+                        "minority_interest": 0.0,
+                        "other_debt_like": 0.0,
+                        "non_operating_assets": 0.0,
+                    },
+                },
+                "scenarios": {
+                    "悲观": {
+                        "params": {"wacc": 0.096, "ke": 0.10, "g_term": 0.03, "exit_pe": 20.0},
+                        "dcf": {"ev": 2147367.4, "eq_val": 2154127.8, "per_share": 289.30, "pv_fcff": 900000.0, "pv_tv": 1247367.4, "tv_share": 0.581},
+                        "sh": {"irr": 0.0727, "term_price": 800.0, "cum_dps": 40.0, "net_share_shrink_end": 0.01, "rows": [{"k": 10, "eps": 40.0}], "buy_prices_by_return": {"10.0": 400.0}},
+                        "current_mos": -0.55,
+                    },
+                    "基准": {
+                        "params": {"wacc": 0.096, "ke": 0.10, "g_term": 0.035, "exit_pe": 26.0},
+                        "dcf": {"ev": 3481554.9, "eq_val": 3519233.3, "per_share": 472.63, "pv_fcff": 1200000.0, "pv_tv": 2281554.9, "tv_share": 0.655, "yearly": [{"k": 1, "pv": 79012.6}]},
+                        "sh": {"irr": 0.1521, "term_price": 1700.0, "cum_dps": 60.0, "net_share_shrink_end": 0.015, "rows": [{"k": 1, "ebit": 187996.0, "ni": 148373.3, "core_cf": 82718.3, "eps": 20.06, "dps": 4.01}], "buy_prices_by_return": {"10.0": 716.15, "12.0": 604.27, "15.0": 471.59}},
+                        "current_mos": 0.048,
+                    },
+                    "乐观": {
+                        "params": {"wacc": 0.096, "ke": 0.10, "g_term": 0.04, "exit_pe": 30.0},
+                        "dcf": {"ev": 4655827.4, "eq_val": 4720689.5, "per_share": 633.99, "pv_fcff": 1500000.0, "pv_tv": 3155827.4, "tv_share": 0.678},
+                        "sh": {"irr": 0.2041, "term_price": 2500.0, "cum_dps": 80.0, "net_share_shrink_end": 0.02, "rows": [{"k": 10, "eps": 83.3}], "buy_prices_by_return": {"10.0": 1000.0}},
+                        "current_mos": 0.29,
+                    },
+                },
+                "mos_prices": {"20.0": 378.11, "30.0": 330.84, "40.0": 283.58},
+                "buy_cap": 330.84,
+                "reverse_g": 0.132,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ledger = build_metrics_ledger(run_dir)
+    by_id = {m["id"]: m for m in ledger["metrics"]}
+    assert by_id["equity_value"]["current_value"] == "$472.63/股"
+    assert by_id["equity_value"]["scenarios"] == {"悲观": "$289.30", "基准": "$472.63", "乐观": "$633.99"}
+    assert "2026-09-30 → 2026-12-28 = 0.2438 年" in by_id["equity_value"]["calculation"]
+    assert by_id["wacc"]["current_value"] == "9.60%"
+    assert by_id["buy_cap"]["current_value"] == "$330.84"
+    assert by_id["irr"]["current_value"] == "15.21%"
+
+
+
+
+
+
+

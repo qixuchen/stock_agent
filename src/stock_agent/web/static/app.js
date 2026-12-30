@@ -40,6 +40,11 @@ const state = {
   artifacts: [],
   currentArtifact: "01a_core.md",
   artifactContent: "",
+  artifactProvenance: null,
+  metricsLedger: null,
+  metricsById: new Map(),
+  provRegistry: new Map(),
+  provPinnedEl: null,
   mode: "preview", // preview | edit
   dirty: false,
   modelOutput: "",
@@ -78,10 +83,473 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+/* Data Provenance helpers (footnotes + deterministic 03_facts.json auto-binding) */
+const PROV_KIND_LABELS = {
+  fact: "[事实]",
+  calc: "[计算]",
+  third_party: "[第三方]",
+  assumption: "[假设]",
+};
+
+function parseFootnoteDef(id, rawBody) {
+  let body = rawBody.trim();
+  let kind = "fact";
+  if (/\[计算\]/.test(body)) kind = "calc";
+  else if (/\[第三方\]/.test(body)) kind = "third_party";
+  else if (/\[假设\]/.test(body)) kind = "assumption";
+  else if (/\[事实\]/.test(body)) kind = "fact";
+
+  const urlMatch = body.match(/https?:\/\/[^\s)）>]+/);
+  const url = urlMatch ? urlMatch[0].replace(/[.,;。，；]+$/, "") : "";
+  const cleanBody = body
+    .replace(/\[(事实|计算|第三方|假设)\]\s*/g, "")
+    .replace(url, "")
+    .trim();
+
+  let formula = cleanBody;
+  let source = `文档脚注 [^${id}]`;
+  const parts = cleanBody.split(/\s*\|\s*来源[:：]?\s*|\s*；\s*来源[:：]?\s*|\s*来源[:：]\s*/);
+  if (parts.length >= 2) {
+    formula = parts[0].trim();
+    source = parts.slice(1).join(" · ").replace(/[|｜\s]+$/, "").trim() || source;
+  }
+
+  return {
+    id: `fn:${id}`,
+    label: `溯源说明（[^${id}]）`,
+    kind,
+    formula: formula || rawBody.trim(),
+    source,
+    url,
+  };
+}
+
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function applyAutoProvenanceToHtml(html, autoEntries, registry) {
+  if (!autoEntries || !autoEntries.length) return { html, count: 0 };
+
+  // Build token -> entry lookup (longest token first; higher priority wins duplicates)
+  const tokenMap = new Map();
+  for (const entry of autoEntries) {
+    registry.set(entry.id, entry);
+    for (const tok of entry.tokens || []) {
+      if (!tokenMap.has(tok)) tokenMap.set(tok, entry);
+    }
+  }
+  const allTokens = [...tokenMap.keys()].sort((a, b) => b.length - a.length);
+  if (!allTokens.length) return { html, count: 0 };
+
+  const pattern = new RegExp(
+    `(?<![0-9.,$])(${allTokens.map(escapeRegex).join("|")})(?![0-9%])`,
+    "g"
+  );
+
+  // Safely process only text segments outside HTML tags and outside code/pre/a/existing prov-token spans
+  const parts = html.split(/(<[^>]+>)/g);
+  let skipDepth = 0;
+  let count = 0;
+  const out = parts.map((part) => {
+    if (part.startsWith("<")) {
+      if (/^<(code|pre|a)\b/i.test(part) || /^<span\b[^>]*class="[^"]*prov-token/i.test(part)) {
+        skipDepth++;
+      } else if (/^<\/(code|pre|a|span)>/i.test(part) && skipDepth > 0) {
+        skipDepth--;
+      }
+      return part;
+    }
+    if (skipDepth > 0 || !part.trim()) return part;
+    return part.replace(pattern, (matched) => {
+      const entry = tokenMap.get(matched);
+      if (!entry) return matched;
+      count++;
+      return `<span class="prov-token prov-${escapeHtml(entry.kind)}" data-prov-id="${escapeHtml(entry.id)}" tabindex="0">${matched}</span>`;
+    });
+  });
+
+  return { html: out.join(""), count };
+}
+
+function extractFiscalYear(label) {
+  if (!label) return null;
+  const s = String(label).trim();
+  const m = s.match(/^(?:FY\s*)?(\d{2}|\d{4})(?:\b|[^0-9])/i);
+  if (!m) return null;
+  const raw = m[1];
+  if (raw.length === 4) {
+    const y = parseInt(raw, 10);
+    return y >= 2005 && y <= 2035 ? String(y) : null;
+  }
+  const y2 = parseInt(raw, 10);
+  return y2 >= 10 && y2 <= 35 ? String(2000 + y2) : null;
+}
+
+function canonicalXbrlMetric(label) {
+  if (!label) return null;
+  const s = String(label).replace(/\[[^\]]*\]/g, "").trim();
+  const low = s.toLowerCase();
+  if (/毛利率/.test(s)) return "gross_margin";
+  if (/营业利润率|营业利率/.test(s)) return "operating_margin";
+  if (/sg&a|销售及管理/.test(low) && /毛利/.test(s)) return "sga_to_gp";
+  if (/研发/.test(s) && /毛利/.test(s)) return "rd_to_gp";
+  if (/capex.*净利|资本开支.*净利/i.test(s)) return "capex_to_ni";
+  if (/长期债务.*净利|长债.*净利/.test(s)) return "lt_debt_to_ni";
+  if (/有效税率|实际税率/.test(s)) return "effective_tax_rate";
+  if (/存量债.*利率|债务综合利率|^利率/.test(s)) return "eff_debt_rate";
+  if (/^fcf|自由现金流/i.test(s) && !/每股|cagr|分位|收益率|p\/fcf/i.test(s)) return "fcf";
+  if (/营收|营业收入|revenue/i.test(s) && !/增速|cagr|占比|ev\/|p\//i.test(s)) return "revenue";
+  if (/营业利润|ebit/i.test(s) && !/率|增速|cagr|ev\/|目标|增长/i.test(s)) return "operating_income";
+  if (/税前利润/.test(s) && !/率|收益率/.test(s)) return "pretax_income";
+  if (/所得税/.test(s)) return "income_tax_expense";
+  if (/净利润|净利/i.test(s) && !/率|增速|cagr|capex|长债|长期债务|分红/i.test(s)) return "net_income";
+  if (/稀释\s*eps|^eps/i.test(s) && !/cagr|10年/i.test(s)) return "diluted_eps";
+  if (/稀释股数/.test(s)) return "diluted_shares";
+  if (/期末.*股|期末股本|期末股数/.test(s)) return "ending_shares";
+  if (/经营现金流|^cfo/i.test(s)) return "operating_cash_flow";
+  if (/资本开支|^capex/i.test(s) && !/净利|率/.test(s)) return "capex";
+  if (/折旧.*摊销|折旧摊销/.test(s)) return "depreciation_amortization";
+  if (/利息支出|利息费用/.test(s)) return "interest_expense";
+  if (/股权激励/.test(s) && !/稀释率/.test(s)) return "stock_based_compensation";
+  if (/现金分红|分红总额/.test(s)) return "dividends_paid";
+  if (/每股分红|^dps/i.test(s) && !/cagr|增长|累计/i.test(s)) return "dividends_per_share";
+  if (/^回购|回购额|回购金额/.test(s) && !/均价/.test(s)) return "share_repurchases";
+  if (/现金及等价物|^现金$/i.test(s)) return "cash_and_equivalents";
+  if (/有息债务|去重.*债务/.test(s) && !/营业利润|利率/.test(s)) return "total_debt";
+  return null;
+}
+
+function canonicalForecastCol(header) {
+  const s = String(header || "").trim();
+  if (/净利润/.test(s)) return "ni";
+  if (/核心现金流|fcff/i.test(s)) return "fcff";
+  if (/每股分红|dps/i.test(s)) return "dps";
+  if (/分红/.test(s)) return "div";
+  if (/回购/.test(s)) return "buyback";
+  if (/增发/.test(s)) return "issue";
+  if (/期末股本/.test(s)) return "shares";
+  if (/^eps/i.test(s)) return "eps";
+  if (/折现/.test(s)) return "dcf";
+  return null;
+}
+
+function canonicalAssumptionParam(label) {
+  const s = String(label || "").replace(/\[[^\]]*\]/g, "").trim();
+  if (/营业利润增长|ebit\s*增长|营收增长/i.test(s)) return "ebit_growth";
+  if (/再投资率/.test(s)) return "reinv";
+  if (/永续.*roiic|永续.*增长|永续g/i.test(s)) return "g_term";
+  if (/roiic/i.test(s)) return "roiic";
+  if (/有效税率|税率/.test(s)) return "tax_rate";
+  if (/wacc|股权资本成本|\bke\b/i.test(s)) return "wacc_ke";
+  if (/第\s*10\s*年.*pe|期末.*pe|合理.*倍数|p\/affo/i.test(s)) return "exit_pe";
+  if (/分红率|分红比例/.test(s)) return "payout";
+  if (/股权激励|sbc.*稀释/i.test(s)) return "sbc";
+  if (/现金.*收益率|短投.*收益率/.test(s)) return "cash_rate";
+  if (/债务利率|存量债|新增债/.test(s)) return "debt_rate";
+  if (/目标.*负债|资本结构/.test(s)) return "target_lev";
+  return null;
+}
+
+function resolveTableCellProvenance(headers, row, colIdx, provPayload, registry) {
+  if (!provPayload || colIdx <= 0) return null;
+  const rawCell = (row[colIdx] ?? "").trim();
+  if (!rawCell || /^(-|—|N\/A|缺失|无意义|不适用|同左|\*)$/i.test(rawCell)) return null;
+  if (!/\d/.test(rawCell)) return null;
+
+  const h0 = (headers[0] || "").trim();
+  const colH = (headers[colIdx] || "").trim();
+  const row0 = (row[0] || "").trim();
+
+  // 0. Key Assumptions Table (04_report.md §4 or 02_assumptions.md §B: h0 is "参数")
+  if (/^参数/.test(h0) && headers.some((h) => /基准|历史参考|合理区间/.test(h))) {
+    const aMap = provPayload.assumptions_map || {};
+    const pKey = canonicalAssumptionParam(row0);
+    const meta = pKey ? aMap[pKey] : null;
+    const cleanParam = row0.replace(/\[[^\]]*\]/g, "").trim();
+
+    if (/历史参考/.test(colH)) {
+      const isThird = /Rf|国债|ERP|Beta|同业|第三方/i.test(rawCell);
+      const url = /Rf|国债/i.test(rawCell)
+        ? "https://fred.stlouisfed.org/series/DGS10"
+        : /ERP/i.test(rawCell)
+        ? "https://pages.stern.nyu.edu/~adamodar/"
+        : "";
+      const cardId = `assump_hist:${pKey || cleanParam}`;
+      const detail = meta && meta.historical ? `02_assumptions.md 记录：${meta.historical}` : rawCell;
+      const card = {
+        id: cardId,
+        label: `历史参考锚点：${cleanParam}`,
+        kind: isThird ? "third_party" : "fact",
+        formula: detail,
+        source: isThird
+          ? "01_data.md §7 折现率输入（FRED / Damodaran / Yahoo）"
+          : "01_data.md（法定历史财报、分部业绩与护城河比率）",
+        url,
+      };
+      registry.set(cardId, card);
+      return card;
+    }
+
+    if (/基准|合理区间|悲观|乐观/.test(colH)) {
+      const cardId = `assump_val:${pKey || cleanParam}:${colH}`;
+      const rationaleColIdx = headers.findIndex((h) => /推导依据/.test(h));
+      const rowRationale = rationaleColIdx >= 0 ? (row[rationaleColIdx] || "").trim() : "";
+      const parts = [];
+      if (meta) {
+        parts.push(`三情景取值：悲观 ${meta.bear} ｜ 基准 ${meta.base} ｜ 乐观 ${meta.bull}`);
+        if (meta.b0_summary) parts.push(`B0 分部加总：${meta.b0_summary}`);
+        if (meta.rationale) parts.push(`阶段 2 推导依据：${meta.rationale}`);
+      } else {
+        parts.push(`取值：${rawCell}`);
+        if (rowRationale) parts.push(`推导依据：${rowRationale}`);
+      }
+      const card = {
+        id: cardId,
+        label: `阶段 2 估值假设：${cleanParam}（${colH}）`,
+        kind: "assumption",
+        formula: parts.join("\n"),
+        source: meta && meta.b0_summary ? "02_assumptions.md §B0 分部汇总 & §B 参数表" : "02_assumptions.md §B 参数表",
+        url: "",
+      };
+      registry.set(cardId, card);
+      return card;
+    }
+  }
+
+  // 1. 10-Year Forecast Table (row0 is 1..10, h0 contains "年")
+  const yearlyCells = provPayload.yearly_cells || {};
+  if (/年/.test(h0) && /^[1-9]$|^10$/.test(row0)) {
+    const fCol = canonicalForecastCol(colH);
+    if (fCol) {
+      const card = yearlyCells[`${row0}|${fCol}`];
+      if (card) {
+        registry.set(card.id, card);
+        return card;
+      }
+    }
+  }
+
+  // 2. Sensitivity Table (h0 contains WACC/折现率, row0 & colH are percentages)
+  if (/wacc|折现率/i.test(h0) && /%$/.test(row0) && /%$/.test(colH)) {
+    const isGt = /永续/.test(h0);
+    const kindKey = isGt ? "gt" : "g1";
+    const sensCells = provPayload.sens_cells || {};
+    const hit = sensCells[`${kindKey}|${row0}|${colH}`];
+    if (hit) {
+      registry.set(hit.id, hit);
+      return hit;
+    }
+    // Dynamic fallback for pre-V2 03_facts.json runs
+    const bm = provPayload.base_meta || {};
+    const keStr = bm.ke != null ? `${(bm.ke * 100).toFixed(2)}%` : "基准 Ke";
+    const curSym = bm.currency === "USD" || !bm.currency ? "$" : `${bm.currency} `;
+    const cardId = `sens_dyn:${kindKey}:${row0}:${colH}`;
+    const card = {
+      id: cardId,
+      label: isGt
+        ? `敏感性：WACC ${row0} × 永续增长 ${colH}`
+        : `敏感性：WACC ${row0} × 前5年增长 ${colH}`,
+      kind: "calc",
+      formula: isGt
+        ? `保持其余基准参数不变，将 WACC 调为 ${row0}、永续增长率调为 ${colH}（永续再投资率 = g ÷ 永续ROIIC 联动，滚动利率 Ke 保持 ${keStr}），重算基准每股价值 = ${curSym}${rawCell}`
+        : `保持其余基准参数不变，将 WACC 调为 ${row0}、前 5 年 EBIT 增速调为 ${colH}（再投资率按增量 ROIIC 同步联动，滚动利率 Ke 保持 ${keStr}），重算基准每股价值 = ${curSym}${rawCell}`,
+      source: "03_model.py（DCF 二维敏感性重算）",
+      url: "",
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+
+  // 3. SEC XBRL Historical Table (both orientations: metric-in-row0/year-in-colH OR year-in-row0/metric-in-colH)
+  const xbrlCells = provPayload.xbrl_cells || {};
+  const yrCol = extractFiscalYear(colH);
+  const yrRow = extractFiscalYear(row0);
+  if (yrCol) {
+    const mKey = canonicalXbrlMetric(row0);
+    if (mKey && xbrlCells[`${mKey}|${yrCol}`]) {
+      const card = xbrlCells[`${mKey}|${yrCol}`];
+      registry.set(card.id, card);
+      return card;
+    }
+  }
+  if (yrRow) {
+    const mKey = canonicalXbrlMetric(colH);
+    if (mKey && xbrlCells[`${mKey}|${yrRow}`]) {
+      const card = xbrlCells[`${mKey}|${yrRow}`];
+      registry.set(card.id, card);
+      return card;
+    }
+  }
+  // TTM column in historical table
+  if (/^TTM\b/i.test(colH)) {
+    const mKey = canonicalXbrlMetric(row0);
+    if (mKey) {
+      const cardId = `ttm:${mKey}`;
+      const cleanName = row0.replace(/\[[^\]]*\]/g, "").trim();
+      const card = {
+        id: cardId,
+        label: `TTM ${cleanName}`,
+        kind: "calc",
+        formula: `TTM = 最近完整财年(10-K) + 本年累计(最新10-Q YTD) − 上年同期累计(上年10-Q YTD) = ${rawCell}`,
+        source: "01_data.md（由最新 10-K 与 10-Q 滚动计算并经 1C Python 复算核验）",
+        url: "",
+      };
+      registry.set(cardId, card);
+      return card;
+    }
+  }
+
+  // 4. CAGR Growth Table
+  const cagrMatch = colH.match(/(3|5|10)\s*年/);
+  if (cagrMatch && /cagr|增长|缩股/i.test(h0 + " " + row0 + " " + colH)) {
+    const n = cagrMatch[1];
+    const cleanRow = row0.replace(/\[[^\]]*\]/g, "").trim();
+    const isShrink = /缩股|缩减/.test(cleanRow);
+    const cardId = `cagr:${cleanRow}:${n}`;
+    const card = {
+      id: cardId,
+      label: `${cleanRow}（${n} 年复合率）`,
+      kind: "calc",
+      formula: isShrink
+        ? `年均净股本缩减率 = 1 − (期末股本 ÷ ${n}年前基期股本)^(1/${n}) = ${rawCell}（正值表示净缩股）`
+        : `${n} 年复合年化增长率 CAGR = (终值 ÷ ${n}年前基值)^(1/${n}) − 1 = ${rawCell}（使用 ${Number(n) + 1} 个年末数据点）`,
+      source: "01_data.md §3 增长表（1C Python 复算核验）",
+      url: "",
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+
+  // 5. Peer Comparison Table (row0 is an uppercase US stock ticker like MSFT, META, AMZN, YUM)
+  if (/^[A-Z]{2,5}$/.test(row0) && !/^(FY|TTM|EPS|FCF|CFO|ROIC|ROE|ROA|WACC|IRR|PE|EV|USD)$/.test(row0)) {
+    const cardId = `peer:${row0}:${colH}`;
+    const card = {
+      id: cardId,
+      label: `同业 ${row0} · ${colH}`,
+      kind: "third_party",
+      formula: `同业 ${row0} 统一日期快照指标 ${colH} = ${rawCell}`,
+      source: `Yahoo Finance (${row0}) · market_get_peers`,
+      url: `https://finance.yahoo.com/quote/${row0}`,
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+
+  // 6. Discount Rate Input Table (FRED / Damodaran / Yahoo Beta)
+  if (/10Y|国债|DGS10/i.test(row0)) {
+    const cardId = `dr:dgs10:${colIdx}`;
+    const card = {
+      id: cardId,
+      label: "10 年期美国国债收益率（无风险利率 Rf）",
+      kind: "third_party",
+      formula: `FRED DGS10 最新有效观测值 = ${rawCell}（用于 CAPM 股权资本成本与永续增长率上限锚定）`,
+      source: "Federal Reserve Economic Data (FRED: DGS10)",
+      url: "https://fred.stlouisfed.org/series/DGS10",
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+  if (/AAA|Aaa|优质公司债/i.test(row0)) {
+    const cardId = `dr:aaa:${colIdx}`;
+    const card = {
+      id: cardId,
+      label: "长期优质公司债收益率（AAA/Aaa）",
+      kind: "third_party",
+      formula: `FRED ICE BofA AAA / Moody's Aaa 长期企业债收益率 = ${rawCell}（用于股权债券法比较与 WACC 下限核对）`,
+      source: "Federal Reserve Economic Data (FRED: BAMLC0A1CAAAEY / AAA)",
+      url: "https://fred.stlouisfed.org/series/BAMLC0A1CAAAEY",
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+  if (/ERP|股权风险溢价/i.test(row0)) {
+    const cardId = `dr:erp:${colIdx}`;
+    const card = {
+      id: cardId,
+      label: "美国隐含股权风险溢价（Implied ERP）",
+      kind: "third_party",
+      formula: `NYU Stern Damodaran 月度美股隐含 ERP = ${rawCell}（用于 CAPM: Ke = Rf + Beta_adj × ERP）`,
+      source: "Prof. Aswath Damodaran (NYU Stern)",
+      url: "https://pages.stern.nyu.edu/~adamodar/",
+    };
+    registry.set(cardId, card);
+    return card;
+  }
+
+  return null;
+}
+
+function applyMetricLinksToHtml(html, metrics) {
+  if (!metrics || !metrics.length) return { html, count: 0 };
+
+  const aliasMap = new Map();
+  for (const m of metrics) {
+    for (const a of m.aliases || []) {
+      const clean = String(a).trim();
+      if (clean && !aliasMap.has(clean)) aliasMap.set(clean, m);
+    }
+  }
+  const aliases = [...aliasMap.keys()].sort((a, b) => b.length - a.length);
+  if (!aliases.length) return { html, count: 0 };
+
+  // Match English/ASCII acronyms on word boundaries and Chinese terms directly
+  const patParts = aliases.map((a) => {
+    const esc = escapeRegex(a);
+    return /^[A-Za-z0-9/_-]+$/.test(a) ? `(?<![A-Za-z0-9_])${esc}(?![A-Za-z0-9_])` : esc;
+  });
+  const pattern = new RegExp(`(${patParts.join("|")})`, "g");
+
+  // Process only text outside HTML tags and outside <a> / <code> / <pre> / existing links
+  const parts = html.split(/(<[^>]+>)/g);
+  let skipDepth = 0;
+  let count = 0;
+  const out = parts.map((part) => {
+    if (part.startsWith("<")) {
+      if (
+        /^<(code|pre|a)\b/i.test(part) ||
+        /^<span\b[^>]*class="[^"]*(?:metric-link|prov-token|tag-)/i.test(part)
+      ) {
+        skipDepth++;
+      } else if (/^<\/(code|pre|a|span)>/i.test(part) && skipDepth > 0) {
+        skipDepth--;
+      }
+      return part;
+    }
+    if (skipDepth > 0 || !part.trim()) return part;
+    return part.replace(pattern, (matched) => {
+      const m = aliasMap.get(matched);
+      if (!m) return matched;
+      count++;
+      return `<span class="metric-link" data-metric-id="${escapeHtml(m.id)}" title="${escapeHtml(m.name)}（${escapeHtml(m.current_value)}）— 点击展开指标查询表">${matched}</span>`;
+    });
+  });
+
+  return { html: out.join(""), count };
+}
+
 /* Lightweight GFM Markdown renderer (zero external CDN dependency) */
-function renderMarkdown(md) {
-  if (!md) return "";
-  const lines = md.replace(/\r\n/g, "\n").split("\n");
+function renderMarkdown(md, provPayload = null) {
+  state.provRegistry = new Map();
+  if (!md) return { html: "", provCount: 0 };
+  const autoEntries = (provPayload && provPayload.auto_entries) || [];
+
+  // Pre-extract standard Markdown footnote definitions: [^id]: explanation
+  const rawLines = md.replace(/\r\n/g, "\n").split("\n");
+  const lines = [];
+  const fnDefs = new Map();
+  for (const ln of rawLines) {
+    const fm = ln.match(/^\s*\[\^([A-Za-z0-9_-]+)\]\s*[:：]\s*(.+)$/);
+    if (fm) {
+      const parsed = parseFootnoteDef(fm[1], fm[2]);
+      fnDefs.set(fm[1], parsed);
+      state.provRegistry.set(parsed.id, parsed);
+    } else {
+      lines.push(ln);
+    }
+  }
+
+  let fnMatchedCount = 0;
   const out = [];
   let i = 0;
 
@@ -94,6 +562,13 @@ function renderMarkdown(md) {
     // Bold & italic
     s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    // Inline provenance footnotes: wrap preceding number/token[^id] as hoverable span
+    s = s.replace(/([\$€£¥+-]?\d[\d,./%-]*x?|\S+)\[\^([A-Za-z0-9_-]+)\]/g, (m, tok, fid) => {
+      const entry = fnDefs.get(fid);
+      if (!entry) return m;
+      fnMatchedCount++;
+      return `<span class="prov-token prov-${escapeHtml(entry.kind)}" data-prov-id="${escapeHtml(entry.id)}" tabindex="0">${tok}</span>`;
+    });
     // Provenance tags
     s = s.replace(/\[事实\]/g, '<span class="tag-fact">[事实]</span>');
     s = s.replace(/\[计算\]/g, '<span class="tag-calc">[计算]</span>');
@@ -173,7 +648,8 @@ function renderMarkdown(md) {
       for (const row of bodyRows) {
         tbl += "<tr>";
         for (let c = 0; c < headers.length; c++) {
-          tbl += `<td>${inline(row[c] ?? "")}</td>`;
+          const cellRaw = row[c] ?? "";
+          tbl += `<td>${inline(cellRaw)}</td>`;
         }
         tbl += "</tr>";
       }
@@ -228,7 +704,10 @@ function renderMarkdown(md) {
     out.push(`<p>${pLines.map(inline).join("<br />")}</p>`);
   }
 
-  return out.join("\n");
+  const rawHtml = out.join("\n");
+  const metrics = (state.metricsLedger && state.metricsLedger.metrics) || [];
+  const linked = applyMetricLinksToHtml(rawHtml, metrics);
+  return { html: linked.html, provCount: fnMatchedCount + linked.count };
 }
 
 function formatTime(iso) {
@@ -336,6 +815,16 @@ async function refreshCurrentRun() {
   state.currentRun.is_running = data.is_running;
   state.artifacts = data.artifacts || [];
   state.modelOutput = data.model_output || "";
+
+  // Load deterministic financial metrics ledger for this run
+  try {
+    const ledger = await api(`/api/runs/${encodeURIComponent(state.currentRunId)}/metrics`);
+    state.metricsLedger = ledger;
+    state.metricsById = new Map((ledger.metrics || []).map((m) => [m.id, m]));
+  } catch {
+    state.metricsLedger = null;
+    state.metricsById = new Map();
+  }
 
   $("#empty-state").classList.add("hidden");
   $("#workspace").classList.remove("hidden");
@@ -564,17 +1053,247 @@ async function loadArtifact(filename) {
     `/api/runs/${encodeURIComponent(state.currentRunId)}/artifacts/${encodeURIComponent(filename)}`
   );
   state.artifactContent = data.content || "";
+  state.artifactProvenance = data.provenance || null;
   $("#artifact-editor").value = state.artifactContent;
   renderArtifactBody();
 }
 
 function renderArtifactBody() {
   const preview = $("#artifact-preview");
+  const provBadge = $("#provenance-count-badge");
+  hideProvenancePopover(true);
   if (state.currentArtifact.endsWith(".py")) {
     preview.innerHTML = `<pre><code>${escapeHtml(state.artifactContent)}</code></pre>`;
+    provBadge.classList.add("hidden");
   } else {
-    preview.innerHTML = renderMarkdown(state.artifactContent);
+    const rendered = renderMarkdown(state.artifactContent, state.artifactProvenance);
+    preview.innerHTML = rendered.html;
+    if (rendered.provCount > 0) {
+      provBadge.textContent = `📖 已关联 ${rendered.provCount} 处金融指标 · 点击展开查询表`;
+      provBadge.classList.remove("hidden");
+    } else {
+      provBadge.classList.add("hidden");
+    }
   }
+}
+
+/* Right Slide-Over Metric Lookup Drawer */
+function openMetricDrawer(metricId = null) {
+  const drawer = $("#metric-drawer");
+  const backdrop = $("#metric-drawer-backdrop");
+  const tickerBadge = $("#drawer-ticker-badge");
+  if (state.metricsLedger) {
+    tickerBadge.textContent = state.metricsLedger.ticker || "";
+  }
+  drawer.classList.remove("hidden");
+  backdrop.classList.remove("hidden");
+  if (metricId && state.metricsById.has(metricId)) {
+    renderMetricDetail(metricId);
+  } else {
+    renderMetricDirectory("");
+  }
+}
+
+function closeMetricDrawer() {
+  $("#metric-drawer").classList.add("hidden");
+  $("#metric-drawer-backdrop").classList.add("hidden");
+}
+
+function renderMetricDetail(metricId) {
+  const m = state.metricsById.get(metricId);
+  if (!m) {
+    renderMetricDirectory("");
+    return;
+  }
+  const body = $("#drawer-body");
+  let timelineHtml = "";
+  if (m.timeline && m.timeline.length) {
+    timelineHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">时间演变路径</div>
+        <table class="metric-timeline-tbl">
+          <thead><tr><th>阶段</th><th>数值</th><th>说明</th></tr></thead>
+          <tbody>
+            ${m.timeline.map((t) => `<tr><td>${escapeHtml(t.stage)}</td><td class="mono">${escapeHtml(t.value)}</td><td>${escapeHtml(t.note || "")}</td></tr>`).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  let scenHtml = "";
+  if (m.scenarios && Object.keys(m.scenarios).length) {
+    scenHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">三情景对比</div>
+        <div class="metric-scen-grid">
+          <div class="metric-scen-item"><div class="metric-scen-k">悲观</div><div class="metric-scen-v">${escapeHtml(m.scenarios["悲观"] || "N/A")}</div></div>
+          <div class="metric-scen-item base"><div class="metric-scen-k">基准</div><div class="metric-scen-v">${escapeHtml(m.scenarios["基准"] || "N/A")}</div></div>
+          <div class="metric-scen-item"><div class="metric-scen-k">乐观</div><div class="metric-scen-v">${escapeHtml(m.scenarios["乐观"] || "N/A")}</div></div>
+        </div>
+      </div>
+    `;
+  }
+
+  let ratHtml = "";
+  if (m.rationale) {
+    ratHtml = `
+      <div class="metric-section">
+        <div class="metric-section-label">阶段 2 推导依据</div>
+        <div class="metric-box">${escapeHtml(m.rationale)}</div>
+      </div>
+    `;
+  }
+
+  const linkHtml = m.url
+    ? ` · <a class="prov-pop-link" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer">打开原始来源 ↗</a>`
+    : "";
+
+  body.innerHTML = `
+    <div>
+      <span class="metric-card-cat">${escapeHtml(m.category)}</span>
+      <h3 class="metric-card-name">${escapeHtml(m.name)}</h3>
+      <span class="metric-card-val">${escapeHtml(m.current_value)}</span>
+    </div>
+    <div class="metric-section">
+      <div class="metric-section-label">指标定义</div>
+      <div class="metric-box">${escapeHtml(m.definition)}</div>
+    </div>
+    <div class="metric-section">
+      <div class="metric-section-label">计算公式</div>
+      <div class="metric-box mono-box">${escapeHtml(m.formula)}</div>
+    </div>
+    <div class="metric-section">
+      <div class="metric-section-label">本次公司具体计算</div>
+      <div class="metric-box mono-box">${escapeHtml(m.calculation)}</div>
+    </div>
+    ${timelineHtml}
+    ${scenHtml}
+    ${ratHtml}
+    <div class="metric-section">
+      <div class="metric-section-label">数据出处</div>
+      <div class="metric-box">${escapeHtml(m.source || "本次估值流水线")}${linkHtml}</div>
+    </div>
+    <div>
+      <button id="btn-drawer-back-dir" class="btn btn-secondary btn-sm btn-block" type="button">← 浏览全部金融指标查询表</button>
+    </div>
+  `;
+  const backBtn = $("#btn-drawer-back-dir");
+  if (backBtn) backBtn.addEventListener("click", () => renderMetricDirectory(""));
+}
+
+function renderMetricDirectory(filterText = "") {
+  const body = $("#drawer-body");
+  const all = (state.metricsLedger && state.metricsLedger.metrics) || [];
+  const q = filterText.trim().toLowerCase();
+  const filtered = q
+    ? all.filter((m) =>
+        `${m.name} ${m.category} ${(m.aliases || []).join(" ")} ${m.definition}`.toLowerCase().includes(q)
+      )
+    : all;
+
+  const grouped = new Map();
+  for (const m of filtered) {
+    if (!grouped.has(m.category)) grouped.set(m.category, []);
+    grouped.get(m.category).push(m);
+  }
+
+  let listHtml = "";
+  for (const [cat, items] of grouped.entries()) {
+    listHtml += `
+      <div class="metric-dir-group">
+        <div class="metric-dir-group-title">${escapeHtml(cat)}（${items.length}）</div>
+        ${items
+          .map(
+            (m) => `
+          <button class="metric-dir-item" data-open-metric="${escapeHtml(m.id)}" type="button">
+            <span class="metric-dir-name">${escapeHtml(m.name)}</span>
+            <span class="metric-dir-val">${escapeHtml(m.current_value)}</span>
+          </button>`
+          )
+          .join("")}
+      </div>
+    `;
+  }
+  if (!listHtml) listHtml = '<div class="empty-hint">未找到匹配的金融指标</div>';
+
+  body.innerHTML = `
+    <input id="metric-dir-search" class="metric-dir-search" type="text" placeholder="搜索指标（如 WACC、再投资率、IRR、EV...）" value="${escapeHtml(filterText)}" />
+    ${listHtml}
+  `;
+
+  const searchInput = $("#metric-dir-search");
+  if (searchInput) {
+    searchInput.addEventListener("input", (e) => renderMetricDirectory(e.target.value));
+    if (filterText) {
+      searchInput.focus();
+      searchInput.setSelectionRange(filterText.length, filterText.length);
+    }
+  }
+  body.querySelectorAll("[data-open-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => renderMetricDetail(btn.dataset.openMetric));
+  });
+}
+
+/* Floating Provenance Popover Controller */
+let _provHideTimer = null;
+
+function showProvenancePopover(targetEl, pinned = false) {
+  const id = targetEl.dataset.provId;
+  const entry = state.provRegistry.get(id);
+  if (!entry) return;
+
+  clearTimeout(_provHideTimer);
+  const pop = $("#prov-popover");
+  const badge = $("#prov-pop-badge");
+  const title = $("#prov-pop-title");
+  const formula = $("#prov-pop-formula");
+  const source = $("#prov-pop-source");
+  const link = $("#prov-pop-link");
+  const closeBtn = $("#prov-pop-close");
+  const hint = $("#prov-pop-pin-hint");
+
+  badge.textContent = PROV_KIND_LABELS[entry.kind] || "[溯源]";
+  badge.className = `prov-kind-badge ${entry.kind || "fact"}`;
+  title.textContent = entry.label || "数据溯源";
+  formula.textContent = entry.formula || "";
+  source.textContent = entry.source ? `来源：${entry.source}` : "";
+  source.classList.toggle("hidden", !entry.source);
+
+  if (entry.url) {
+    link.href = entry.url;
+    link.classList.remove("hidden");
+  } else {
+    link.classList.add("hidden");
+  }
+
+  closeBtn.classList.toggle("hidden", !pinned);
+  hint.textContent = pinned ? "已固定 · 点击空白处关闭" : "点击数字可固定浮窗";
+
+  pop.classList.remove("hidden");
+
+  // Smart viewport positioning
+  const rect = targetEl.getBoundingClientRect();
+  const popRect = pop.getBoundingClientRect();
+  let top = rect.bottom + 8;
+  if (top + popRect.height > window.innerHeight - 12) {
+    top = Math.max(12, rect.top - popRect.height - 8);
+  }
+  let left = rect.left;
+  if (left + popRect.width > window.innerWidth - 12) {
+    left = Math.max(12, window.innerWidth - popRect.width - 12);
+  }
+  pop.style.top = `${top}px`;
+  pop.style.left = `${left}px`;
+}
+
+function hideProvenancePopover(force = false) {
+  if (!force && state.provPinnedEl) return;
+  if (state.provPinnedEl) {
+    state.provPinnedEl.classList.remove("pinned");
+    state.provPinnedEl = null;
+  }
+  $("#prov-popover").classList.add("hidden");
 }
 
 function setViewMode(mode) {
@@ -936,5 +1655,91 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("#btn-clear-logs").addEventListener("click", () => {
     $("#log-stream").innerHTML = '<div class="log-empty">日志已清空。</div>';
+  });
+
+  // Toggle right log & isolation pane (persisted in localStorage)
+  function applyLogPaneHidden(hidden) {
+    const pane = $("#log-pane");
+    const btn = $("#btn-toggle-log-pane");
+    if (!pane || !btn) return;
+    pane.classList.toggle("collapsed", hidden);
+    btn.textContent = hidden ? "显示日志栏" : "隐藏日志栏";
+    try { localStorage.setItem("stock_agent_hide_log_pane", hidden ? "1" : "0"); } catch {}
+  }
+  let initHidden = false;
+  try { initHidden = localStorage.getItem("stock_agent_hide_log_pane") === "1"; } catch {}
+  applyLogPaneHidden(initHidden);
+
+  $("#btn-toggle-log-pane").addEventListener("click", () => {
+    const pane = $("#log-pane");
+    applyLogPaneHidden(!pane.classList.contains("collapsed"));
+  });
+  $("#btn-collapse-log-pane").addEventListener("click", () => applyLogPaneHidden(true));
+
+  // Data provenance hover & click-to-pin interactions
+  const previewEl = $("#artifact-preview");
+  const popEl = $("#prov-popover");
+
+  previewEl.addEventListener("mouseover", (e) => {
+    if (state.provPinnedEl) return;
+    const tok = e.target.closest(".prov-token");
+    if (tok) showProvenancePopover(tok, false);
+  });
+
+  previewEl.addEventListener("mouseout", (e) => {
+    if (state.provPinnedEl) return;
+    const tok = e.target.closest(".prov-token");
+    if (tok) {
+      clearTimeout(_provHideTimer);
+      _provHideTimer = setTimeout(() => hideProvenancePopover(false), 160);
+    }
+  });
+
+  previewEl.addEventListener("click", (e) => {
+    const mLink = e.target.closest(".metric-link");
+    if (mLink) {
+      e.stopPropagation();
+      openMetricDrawer(mLink.dataset.metricId);
+      return;
+    }
+    const tok = e.target.closest(".prov-token");
+    if (!tok) return;
+    e.stopPropagation();
+    if (state.provPinnedEl === tok) {
+      hideProvenancePopover(true);
+      return;
+    }
+    if (state.provPinnedEl) state.provPinnedEl.classList.remove("pinned");
+    state.provPinnedEl = tok;
+    tok.classList.add("pinned");
+    showProvenancePopover(tok, true);
+  });
+
+  $("#btn-open-metrics-drawer").addEventListener("click", () => openMetricDrawer(null));
+  $("#btn-drawer-all").addEventListener("click", () => renderMetricDirectory(""));
+  $("#btn-drawer-close").addEventListener("click", closeMetricDrawer);
+  $("#metric-drawer-backdrop").addEventListener("click", closeMetricDrawer);
+  $("#btn-drawer-download").addEventListener("click", () => {
+    if (!state.currentRunId) return;
+    window.open(`/api/runs/${encodeURIComponent(state.currentRunId)}/metrics/download`, "_blank");
+  });
+
+  popEl.addEventListener("mouseenter", () => clearTimeout(_provHideTimer));
+  popEl.addEventListener("mouseleave", () => {
+    if (!state.provPinnedEl) {
+      _provHideTimer = setTimeout(() => hideProvenancePopover(false), 160);
+    }
+  });
+  $("#prov-pop-close").addEventListener("click", () => hideProvenancePopover(true));
+  document.addEventListener("click", (e) => {
+    if (state.provPinnedEl && !e.target.closest("#prov-popover") && !e.target.closest(".prov-token")) {
+      hideProvenancePopover(true);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.provPinnedEl) hideProvenancePopover(true);
+      closeMetricDrawer();
+    }
   });
 });
