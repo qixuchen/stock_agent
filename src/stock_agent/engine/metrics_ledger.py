@@ -180,6 +180,80 @@ def _extract_discount_rate_facts(run_dir: Path) -> dict[str, dict[str, str]]:
     return out
 
 
+def _extract_hist_multiples_table(run_dir: Path) -> tuple[dict[str, Any] | None, str, str]:
+    """Extract historical year-end valuation multiples table (e.g. 11Y PE & P/FCF) from 01_data.md §7."""
+    tables = _extract_section_tables(run_dir / "01_data.md", r"7[\.\s、]|历史估值|历史年末")
+    for tbl in tables:
+        hdr_join = " ".join(tbl["headers"]).lower()
+        row_keys = [r[0].lower() for r in tbl["rows"] if r]
+        is_hist = ("中位" in hdr_join) and any(
+            re.search(r"\bpe\b|p/fcf|p/b|p/affo|ev/sales", rk) for rk in row_keys
+        )
+        if not is_hist:
+            continue
+        parts: list[str] = []
+        for r in tbl["rows"]:
+            if len(r) >= 2:
+                k = r[0].strip()
+                med = r[-1].strip()
+                if med and not re.search(r"N/A|缺失|^[-—]+$", med, re.IGNORECASE):
+                    med_fmt = med if med.lower().endswith("x") else f"{med}x"
+                    k_clean = re.sub(r"\s*x$", "", k, flags=re.IGNORECASE)
+                    parts.append(f"{k_clean} 中位 {med_fmt}")
+        val_str = " · ".join(parts[:2]) if parts else "见明细表"
+        yr_cols = [h for h in tbl["headers"][1:-1] if h]
+        period_note = f"样本期 {yr_cols[0]}–{yr_cols[-1]}（共 {len(yr_cols)} 期）" if len(yr_cols) >= 2 else ""
+        calc_str = (f"{period_note}；" if period_note else "") + ("，".join(parts) if parts else "详见下方历史估值倍数表。")
+        detail = {
+            "title": "自身历史年末估值倍数及中位数（来自 01_data.md §7）",
+            "headers": tbl["headers"],
+            "rows": tbl["rows"],
+        }
+        return detail, val_str, calc_str
+    return None, "见 01_data.md §7", "历史年末倍数表详见 01_data.md 第 7 节。"
+
+
+def _extract_peer_multiples_table(run_dir: Path) -> tuple[dict[str, Any] | None, str, str]:
+    """Extract comparable peer valuation multiples table from 01_data.md §7."""
+    tables = _extract_section_tables(run_dir / "01_data.md", r"7[\.\s、]|同业")
+    for tbl in tables:
+        hdr_join = " ".join(tbl["headers"]).lower()
+        if not (("公司" in hdr_join or "ticker" in hdr_join) and any(k in hdr_join for k in ("远期pe", "ev/ebit", "ev/收入", "p/fcf"))):
+            continue
+        headers = tbl["headers"]
+        rows = tbl["rows"]
+        peers = [r[0].strip() for r in rows if r and "中位" not in r[0]]
+        med_row = next((r for r in rows if r and "中位" in r[0]), None)
+        med_parts: list[str] = []
+        if med_row:
+            for col_label, target_kws in (
+                ("远期PE", ("远期pe", "forward pe")),
+                ("P/FCF", ("p/fcf",)),
+                ("EV/EBIT", ("ev/ebit",)),
+                ("EV/收入", ("ev/收入", "ev/sales")),
+            ):
+                for idx, h in enumerate(headers):
+                    if any(kw in h.lower() for kw in target_kws) and idx < len(med_row):
+                        v = med_row[idx].strip()
+                        if v and not re.search(r"N/A|缺失|^[-—]+$", v, re.IGNORECASE):
+                            v_fmt = v if v.lower().endswith("x") else f"{v}x"
+                            med_parts.append(f"{col_label} {v_fmt}")
+                        break
+        val_str = " · ".join(med_parts[:2]) if med_parts else (f"{len(peers)} 家同业" if peers else "见明细表")
+        calc_str = (
+            f"可比同业（{len(peers)} 家：{', '.join(peers)}）统一截面中位数：" + "，".join(med_parts)
+            if med_parts
+            else "详见下方可比同业估值对标表。"
+        )
+        detail = {
+            "title": "可比同业估值与经营指标对标表（来自 01_data.md §7）",
+            "headers": headers,
+            "rows": rows,
+        }
+        return detail, val_str, calc_str
+    return None, "见 01_data.md §7", "可比同业倍数表详见 01_data.md 第 7 节。"
+
+
 def _extract_market_snapshot(run_dir: Path) -> dict[str, str]:
     """Extract observed PE, Forward PE, P/FCF, FCF yield, dividend yield, and market cap from 01_market.md."""
     mp = run_dir / "01_market.md"
@@ -1607,6 +1681,86 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
     )
 
+    hist_tbl, hist_val, hist_calc = _extract_hist_multiples_table(run_dir)
+    add_metric(
+        mid="hist_multiples",
+        name="自身历史估值倍数（11 年中位数）",
+        short_name="历史估值中位数",
+        category="市场估值倍数",
+        node_type="fact",
+        layer=1,
+        branch="aux",
+        aliases=[
+            "历史PE中位数",
+            "历史PE中位",
+            "历史P/FCF中位数",
+            "历史P/FCF中位",
+            "历史P/FCF",
+            "历史PE",
+            "PE历史分位数",
+            "PE历史分位",
+            "历史估值中位数",
+            "历史分位数",
+            "历史分位",
+        ],
+        definition="公司自身过去多年（通常 10–11 个完整财年）年末收盘价对应 PE、P/FCF 的历史序列与中位数，用来衡量市场历史上通常给这家公司什么估值水平（纵向自身对比）。",
+        formula="历史中位数隐含每股价值 = 目标公司当前正常化每股指标 × 自身历史中位数倍数",
+        formula_latex=r"V_{\text{历史}} = \text{EPS}_0^{\text{norm}} \times \text{PE}_{\text{hist,med}},\quad V_{\text{历史 P/FCF}} = \text{FCF/股} \times (\text{P/FCF})_{\text{hist,med}}",
+        current_value=hist_val,
+        calculation=hist_calc,
+        detail_table=hist_tbl,
+        inputs=[],
+        scenario_calculations=_uniform_sc_calc(
+            rf"\text{{自身历史中位数}} = \text{{{_tex_esc(hist_val)}}}",
+            hist_calc,
+        ),
+        source="01_data.md §7 · Yahoo Finance 年末价 × SEC 法定每股指标",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
+    peer_tbl, peer_val, peer_calc = _extract_peer_multiples_table(run_dir)
+    add_metric(
+        mid="peer_multiples",
+        name="可比同业估值倍数（行业中位数）",
+        short_name="同业估值中位数",
+        category="市场估值倍数",
+        node_type="fact",
+        layer=1,
+        branch="aux",
+        aliases=[
+            "同业远期PE中位数",
+            "同业远期PE中位",
+            "同业远期PE",
+            "同业P/FCF中位数",
+            "同业P/FCF中位",
+            "同业P/FCF",
+            "同业EV/EBIT中位数",
+            "同业EV/EBIT中位",
+            "同业EV/EBIT",
+            "同业EV/收入中位数",
+            "同业EV/收入中位",
+            "同业EV/收入",
+            "同业PE中位数",
+            "同业PE",
+            "同业中位数",
+            "同业中位",
+            "同业倍数",
+        ],
+        definition="选取 3–5 家同行业可比公司在同一交易日的远期 PE、P/FCF、EV/EBIT、EV/收入中位数，用于衡量市场目前给同行的定价基准（横向行业对比；有效样本不足 3 家时降权或标 N/A）。",
+        formula="同业远期PE隐含价 = 基准Y1预期EPS × 同业远期PE中位；同业EV/EBIT隐含价 = (EBIT × 同业EV/EBIT中位 − 净负债 + 非经营资产) ÷ 股本",
+        formula_latex=r"V_{\text{同业PE}} = \text{EPS}_1 \times \text{PE}_{\text{peer,fwd}},\quad V_{\text{同业EV/EBIT}} = \frac{\text{EBIT}_0 \times (\text{EV/EBIT})_{\text{peer}} - \text{净负债} + \text{非经营资产}}{N_0}",
+        current_value=peer_val,
+        calculation=peer_calc,
+        detail_table=peer_tbl,
+        inputs=[],
+        scenario_calculations=_uniform_sc_calc(
+            rf"\text{{可比同业中位数}} = \text{{{_tex_esc(peer_val)}}}",
+            peer_calc,
+        ),
+        source="01_data.md §7 · Yahoo Finance 同日统一口径",
+        url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
+    )
+
     ke_sc_vals = _sc_dict("ke", lambda v: _fpct(v, 2)) if has_facts else {k: "待阶段 3 计算" for k in SCENARIO_KEYS}
     ke_base_f = base_sc.get("ke")
     ke_sc_calcs: dict[str, dict[str, str]] = {}
@@ -1765,7 +1919,7 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         node_type="derived",
         layer=2,
         branch="aux",
-        aliases=["市盈率", "静态PE", "动态PE", "滚动PE", "TTM PE", "历史PE中位数", "历史PE", "同业PE", "远期PE", "P/E", "PE"],
+        aliases=["市盈率", "静态PE", "动态PE", "滚动PE", "TTM PE", "远期PE", "P/E", "PE"],
         definition="衡量投资者为每 1 元净利润支付的价格倍数（静态回本年数）；区分 GAAP 报告口径（TTM PE）、剔除一次性损益的正常化 PE，以及预期远期 PE。",
         formula="PE = 当前股价 ÷ 每股收益 (EPS) = 总市值 ÷ 净利润",
         formula_latex=r"\text{PE} = \frac{P_0}{\text{EPS}} = \frac{\text{总市值}}{\text{净利润}}",
@@ -1897,7 +2051,7 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         node_type="derived",
         layer=2,
         branch="aux",
-        aliases=["企业价值倍数", "同业EV/EBIT", "EV/EBIT"],
+        aliases=["企业价值倍数", "EV/EBIT"],
         definition="剔除资本结构（现金/负债差异）与税率干扰后的核心经营估值倍数，最适合跨公司横向比较经营资产的定价高低。",
         formula="EV/EBIT = (总市值 + 净负债 − 非经营资产) ÷ 正常化营业利润 (EBIT)",
         formula_latex=r"\text{EV/EBIT} = \frac{\text{总市值} + \text{净负债} - \text{非经营资产}}{\text{EBIT}_0^{\text{norm}}}",
@@ -2318,9 +2472,11 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         calculation="对有效样本不足（<3 家）或基数受峰值 CapEx/一次性损益扭曲的倍数标 N/A 或降权，不强行估填。",
         scenario_calculations=_uniform_sc_calc(rel_tex, f"相对估值法隐含参考价 = {rel_val_str}"),
         inputs=[
-            {"id": "pe_ratio", "role": "PE 倍数参考"},
-            {"id": "p_fcf", "role": "P/FCF 倍数参考"},
-            {"id": "ev_ebit", "role": "EV/EBIT 倍数参考"},
+            {"id": "hist_multiples", "role": "自身历史倍数中位数"},
+            {"id": "peer_multiples", "role": "可比同业倍数中位数"},
+            {"id": "pe_ratio", "role": "当前 PE 参照"},
+            {"id": "p_fcf", "role": "当前 P/FCF 参照"},
+            {"id": "ev_ebit", "role": "当前 EV/EBIT 参照"},
             {"id": "ebit_norm", "role": "EV/EBIT 经营基数"},
             {"id": "ni_pretax_norm", "role": "PE 盈利基数"},
             {"id": "net_debt", "role": "EV 股权桥接"},
