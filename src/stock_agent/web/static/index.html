@@ -27,7 +27,10 @@
       </div>
 
       <div class="sidebar-footer">
-        <button id="btn-open-settings" class="btn btn-ghost btn-block settings-trigger">
+        <button id="btn-open-library" class="btn btn-ghost btn-block settings-trigger" type="button">
+          <span>📚 本地公司资料库</span>
+        </button>
+        <button id="btn-open-settings" class="btn btn-ghost btn-block settings-trigger" type="button">
           <span id="llm-status-dot" class="dot dot-warn"></span>
           <span>模型与接口设置</span>
         </button>
@@ -77,6 +80,11 @@
             <span id="ws-pipeline-badge" class="badge">idle</span>
           </div>
           <div class="ws-actions">
+            <select id="ws-data-mode" class="ws-mode-select" title="切换阶段 1 数据获取策略（默认模式 B：本地原料优先）">
+              <option value="local_raw">模式 B：本地原料优先（默认）</option>
+              <option value="fast_reuse">模式 A：极速复用阶段 1</option>
+              <option value="force_online">模式 C：强制联网全量重抓</option>
+            </select>
             <button id="btn-primary-action" class="btn btn-primary">运行 1A → 1D（至检查点 1）</button>
             <button id="btn-cancel-run" class="btn btn-danger hidden">停止运行</button>
             <button id="btn-toggle-log-pane" class="btn btn-ghost" type="button" title="隐藏或显示右侧运行日志与隔离规则面板">隐藏日志栏</button>
@@ -199,7 +207,7 @@
               <ul>
                 <li><strong>1A</strong>：仅查法定文件，不查股价与同业</li>
                 <li><strong>1B</strong>：历史/利率写 <code>01b_history.md</code>，股价写 <code>01_market.md</code></li>
-                <li><strong>1C / 1D / 2</strong>：物理隔离 <code>01_market.md</code>，禁用行情工具（1D 发现漏抓最多自动打回 1 轮）</li>
+                <li><strong>1C / 1D / 2</strong>：物理隔离 <code>01_market.md</code>，禁用行情工具（1D 质检条件式最多自动打回 2 轮：硬检查全绿则 1 轮止步）</li>
                 <li><strong>3</strong>：强制运行 <code>03_model.py</code> 后才允许写估值表</li>
                 <li><strong>4</strong>：零检索零重算，仅基于 4 份产物汇总报告</li>
               </ul>
@@ -221,6 +229,7 @@
         <div class="quick-fill-row">
           <span class="muted">快速示例：</span>
           <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-mcd">McDonald's (MCD)</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-goog">Google (GOOG)</button>
           <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-aapl">Apple (AAPL)</button>
           <button type="button" class="btn btn-ghost btn-xs" id="btn-quick-msft">Microsoft (MSFT)</button>
         </div>
@@ -232,6 +241,36 @@
           <span>美股代码 (Ticker)</span>
           <input id="new-ticker" type="text" required placeholder="例如：MCD" />
         </label>
+        <div id="new-run-library-box" class="new-run-lib-box">
+          <div class="new-run-lib-head">
+            <span>阶段 1 数据获取策略</span>
+            <span id="new-run-lib-badge" class="badge badge-muted">输入代码后自动体检</span>
+          </div>
+          <div id="new-run-lib-hint" class="muted" style="font-size:11.5px;">支持本地资料库解耦复用；删除分析任务不会删除已下载的公司资料。</div>
+          <div class="mode-radio-group">
+            <label class="mode-radio-card" id="mode-card-fast">
+              <input type="radio" name="new-data-mode" value="fast_reuse" />
+              <div>
+                <div class="mode-radio-title">模式 A：极速复用本地已核验阶段 1 <span class="badge badge-ok" style="font-size:10px;">~2秒</span></div>
+                <div class="mode-radio-desc">需通过 4 项完整度校验（含最新 SEC 财报检查与 7 天有效期），仅刷新实时股价后直达检查点 1；不齐则自动回退模式 B。</div>
+              </div>
+            </label>
+            <label class="mode-radio-card" id="mode-card-raw">
+              <input type="radio" name="new-data-mode" value="local_raw" checked />
+              <div>
+                <div class="mode-radio-title">模式 B：本地原料优先重跑阶段 1</div>
+                <div class="mode-radio-desc">直接读取本地 SEC 原文与未过期（默认 7 天内）的同业/利率/网页缓存，仅增量下载缺失或过期项。</div>
+              </div>
+            </label>
+            <label class="mode-radio-card" id="mode-card-online">
+              <input type="radio" name="new-data-mode" value="force_online" />
+              <div>
+                <div class="mode-radio-title">模式 C：强制联网全量重抓</div>
+                <div class="mode-radio-desc">忽略本地缓存，重新联网抓取全部资料并覆盖更新本地资料库。</div>
+              </div>
+            </label>
+          </div>
+        </div>
         <div class="field-grid-2">
           <label class="field">
             <span>阶段 3 目标收益率 (%)</span>
@@ -247,6 +286,25 @@
           <button type="submit" class="btn btn-primary">创建任务</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Modal: Local Company Library -->
+  <div id="modal-library" class="modal-backdrop hidden">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3>📚 本地公司资料库（与分析任务存储解耦）</h3>
+        <button class="modal-close" data-close="modal-library">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="lib-modal-top">
+          <span id="lib-ttl-summary" class="muted" style="font-size:12px;">删除分析任务仅删除报告，不会删除此处资料；删除此处资料也不会影响已有分析报告。</span>
+          <button id="btn-lib-refresh-all" class="btn btn-ghost btn-xs" type="button">刷新列表</button>
+        </div>
+        <div id="library-list" class="lib-list">
+          <div class="empty-hint">加载中...</div>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -298,6 +356,10 @@
           <label class="field" style="margin-top:8px;">
             <span>Tavily Search API Key（可选，不填则自动使用 SEC 全文检索 + DuckDuckGo）</span>
             <input id="set-tavily-key" type="password" placeholder="tvly-..." autocomplete="off" />
+          </label>
+          <label class="field" style="margin-top:8px;">
+            <span>第三方/网页/利率资料自动过期天数（DATA_TTL_DAYS，默认 7 天）</span>
+            <input id="set-data-ttl-days" type="number" min="1" max="90" step="1" value="7" />
           </label>
         </details>
 

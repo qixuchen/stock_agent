@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -67,10 +71,52 @@ def filter_blind_search_results(
 
 
 class WebSearchClient:
-    """Web search with optional Stage-2 target-price query guard."""
+    """Web search with optional Stage-2 target-price query guard and 7-day local disk cache."""
 
-    def __init__(self, tavily_api_key: str = "") -> None:
+    def __init__(
+        self,
+        tavily_api_key: str = "",
+        *,
+        cache_dir: Path | None = None,
+        ttl_seconds: int = 86400 * 7,
+        force_refresh: bool = False,
+    ) -> None:
         self.tavily_api_key = tavily_api_key.strip()
+        self.cache_dir = cache_dir
+        self.ttl_seconds = max(60, int(ttl_seconds))
+        self.force_refresh = bool(force_refresh)
+
+    def _cache_path(self, q_clean: str, max_results: int) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        key = hashlib.sha256(f"{q_clean.lower()}|{max_results}".encode("utf-8")).hexdigest()[:16]
+        return self.cache_dir / f"search_{key}.json"
+
+    def _read_cache(self, q_clean: str, max_results: int) -> dict[str, Any] | None:
+        cp = self._cache_path(q_clean, max_results)
+        if cp is None or self.force_refresh or not cp.exists():
+            return None
+        try:
+            if (time.time() - cp.stat().st_mtime) < self.ttl_seconds:
+                data = json.loads(cp.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("results"):
+                    data["cache_hit"] = True
+                    return data
+        except Exception:
+            return None
+        return None
+
+    def _write_cache(self, q_clean: str, max_results: int, payload: dict[str, Any]) -> None:
+        cp = self._cache_path(q_clean, max_results)
+        if cp is None or not payload.get("results"):
+            return
+        try:
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            to_save = dict(payload)
+            to_save.pop("cache_hit", None)
+            cp.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     async def search(
         self,
@@ -97,8 +143,15 @@ class WebSearchClient:
                     "results": [],
                 }
 
+        cached = self._read_cache(q_clean, max_results)
+        if cached is not None:
+            cached["results"] = filter_blind_search_results(cached.get("results", []), forbid_price_for_ticker)
+            if cached["results"]:
+                return cached
+
         if self.tavily_api_key:
             res = await self._search_tavily(q_clean, max_results=max_results)
+            self._write_cache(q_clean, max_results, res)
             res["results"] = filter_blind_search_results(res.get("results", []), forbid_price_for_ticker)
             return res
 
@@ -108,18 +161,24 @@ class WebSearchClient:
 
         for q_try in queries_to_try:
             gnews = await self._search_google_news_rss(q_try, max_results=max_results)
+            if gnews.get("results"):
+                self._write_cache(q_clean, max_results, gnews)
             safe_g = filter_blind_search_results(gnews.get("results", []), forbid_price_for_ticker)
             if safe_g:
                 gnews["results"] = safe_g
                 return gnews
 
             ddg = await self._search_duckduckgo_lite(q_try, max_results=max_results)
+            if ddg.get("results"):
+                self._write_cache(q_clean, max_results, ddg)
             safe_d = filter_blind_search_results(ddg.get("results", []), forbid_price_for_ticker)
             if safe_d:
                 ddg["results"] = safe_d
                 return ddg
 
             bing = await self._search_bing_rss(q_try, max_results=max_results)
+            if bing.get("results"):
+                self._write_cache(q_clean, max_results, bing)
             safe_b = filter_blind_search_results(bing.get("results", []), forbid_price_for_ticker)
             if safe_b:
                 bing["results"] = safe_b

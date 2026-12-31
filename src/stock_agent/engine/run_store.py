@@ -41,6 +41,7 @@ class RunStore:
         target_return_pct: float = 10.0,
         margin_of_safety_pct: float = 30.0,
         company_overrides: str = "",
+        data_mode: str = "local_raw",
     ) -> dict[str, Any]:
         sym = _sanitize_ticker(ticker)
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -65,6 +66,7 @@ class RunStore:
             "pipeline_status": "idle",  # idle | running | awaiting_checkpoint_1 | awaiting_checkpoint_2 | completed | blocked | error
             "current_stage": None,
             "error_message": "",
+            "data_mode": data_mode if data_mode in ("fast_reuse", "local_raw", "force_online") else "local_raw",
             "stage1_rework_rounds": 0,
             "stage3_config": {
                 "target_return_pct": float(target_return_pct),
@@ -110,6 +112,7 @@ class RunStore:
             raise FileNotFoundError(f"Run '{run_id}' not found.")
         state = json.loads(sp.read_text(encoding="utf-8"))
         state.setdefault("stage1_rework_rounds", 0)
+        state.setdefault("data_mode", "local_raw")
         stages_map = state.setdefault("stages", {})
         for sid in STAGE_ORDER:
             if sid not in stages_map:

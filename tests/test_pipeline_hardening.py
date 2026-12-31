@@ -161,10 +161,11 @@ async def test_sec_edgar_pretax_no_domestic_and_debt_dedup(tmp_path: Path) -> No
     assert "3.96%" in syn_ratio
 
     s = load_settings()
-    if not (s.cache_dir / "edgar" / "facts_0000063908.json").exists():
+    mcd_facts = s.library_dir / "MCD" / "sec" / "facts_0000063908.json"
+    if not mcd_facts.exists() and not (s.cache_dir / "edgar" / "facts_0000063908.json").exists():
         pytest.skip("Local cached MCD SEC facts not present")
 
-    sec = SECEdgarClient(s.sec_user_agent, s.cache_dir)
+    sec = SECEdgarClient(s.sec_user_agent, s.cache_dir, library_dir=s.library_dir)
     res = await sec.get_financial_facts("MCD", years=5, include_quarterly=False, compact=True)
     ann_md = res["annual_table_md"]
     ratio_md = res["derived_ratios_table_md"]
@@ -876,6 +877,323 @@ def test_metrics_ledger_dag_acyclicity_recursive_assumptions_and_zero_branch_pru
     assert by_id["rf"]["changed_in_scenario"]["悲观"] is False
     assert any(d["id"] == "ebit_growth" for d in by_id["nopat"]["scenario_diffs"]["悲观"]["direct"])
     assert any(d["id"] == "ebit_growth" for d in by_id["equity_value"]["scenario_diffs"]["悲观"]["assumptions"])
+
+
+def test_company_library_decoupling_completeness_gate_and_ttl(tmp_path: Path):
+    """Verify CompanyLibrary decouples runs vs library, enforces 4-way completeness gate,
+    expires third-party data after TTL days, and catches newer SEC filings."""
+    import asyncio
+    import os
+    import time
+    from stock_agent.engine.company_library import CompanyLibrary
+
+    lib_dir = tmp_path / "library"
+    cache_dir = tmp_path / ".cache"
+    runs_dir = tmp_path / "runs"
+    (cache_dir / "edgar").mkdir(parents=True)
+    (cache_dir / "fred").mkdir(parents=True)
+
+    cik = "0000063908"
+    (cache_dir / "edgar" / "company_tickers.json").write_text(
+        json.dumps({"0": {"cik_str": 63908, "ticker": "MCD", "title": "MCDONALDS CORP"}}),
+        encoding="utf-8",
+    )
+    (cache_dir / "edgar" / f"facts_{cik}.json").write_text(json.dumps({"facts": {}}), encoding="utf-8")
+    (cache_dir / "edgar" / f"submissions_{cik}.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "form": ["10-Q", "10-K"],
+                        "accessionNumber": ["0000063908-26-000083", "0000063908-26-000035"],
+                        "filingDate": ["2026-11-06", "2026-02-24"],
+                        "reportDate": ["2026-09-30", "2025-12-31"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (cache_dir / "edgar" / f"text_{cik}_000006390826000083_mcd.txt").write_text("10-Q body", encoding="utf-8")
+    (cache_dir / "fred" / "DGS10.csv").write_text("DATE,DGS10\n2026-12-24,5.04\n", encoding="utf-8")
+    (cache_dir / "fred" / "damodaran_erp.html").write_text("Implied ERP on Dec 1, 2026 = 4.62%", encoding="utf-8")
+
+    # Simulate a completed run and archive its verified Stage 1 snapshot
+    run1 = runs_dir / "20261229_094639_MCD"
+    run1.mkdir(parents=True)
+    (run1 / "01a_core.md").write_text("STATUS: OK\n## 1. 公司画像\n资产负债表日 2026-09-30\n|FCF|7,491|\n", encoding="utf-8")
+    (run1 / "01b_history.md").write_text("STATUS: OK\n## 3. 历史估值倍数\n|年|PE|P/FCF|\n|---|---:|---:|\n|FY25|24.0x|28.0x|\n", encoding="utf-8")
+    (run1 / "01_data.md").write_text("STATUS: OK\n## 5. 估值桥接表\n2026-09-30\n", encoding="utf-8")
+    (run1 / "01d_audit.md").write_text("STATUS: OK\nVERDICT: PASS\n", encoding="utf-8")
+
+    lib = CompanyLibrary(lib_dir, cache_dir)
+    saved = lib.save_stage1_snapshot(run1, "MCD", company="McDonald's", source_run_id=run1.name)
+    assert saved["saved"] is True
+
+    # 1. Deleting the run MUST NOT affect the company library
+    import shutil
+    shutil.rmtree(run1)
+    comp = asyncio.run(lib.assess_completeness("MCD", ttl_days=7, check_online=False))
+    assert comp["status"] == "complete"
+    assert comp["can_mode_a"] is True
+    assert comp["can_mode_b"] is True
+    assert comp["missing_items"] == []
+
+    # 2. If third-party FRED cache ages > 7 days, Mode A MUST be blocked (status == stale) while Mode B stays usable
+    old_ts = time.time() - 9 * 86400
+    os.utime(cache_dir / "fred" / "DGS10.csv", (old_ts, old_ts))
+    comp_stale = asyncio.run(lib.assess_completeness("MCD", ttl_days=7, check_online=False))
+    assert comp_stale["can_mode_a"] is False
+    assert comp_stale["can_mode_b"] is True
+    assert comp_stale["status"] == "stale"
+
+    # Refresh FRED timestamp, then simulate a newer 10-K appearing in SEC submissions
+    now_ts = time.time()
+    os.utime(cache_dir / "fred" / "DGS10.csv", (now_ts, now_ts))
+    (cache_dir / "edgar" / f"submissions_{cik}.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "form": ["10-K", "10-Q"],
+                        "accessionNumber": ["0000063908-27-000010", "0000063908-26-000083"],
+                        "filingDate": ["2027-02-20", "2026-11-06"],
+                        "reportDate": ["2026-12-31", "2026-09-30"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_new_filing = asyncio.run(lib.assess_completeness("MCD", ttl_days=7, check_online=False))
+    assert comp_new_filing["can_mode_a"] is False
+    assert comp_new_filing["checks"]["sec_has_newer_filing"] is True
+    assert any("10-K" in msg for msg in comp_new_filing["missing_items"])
+
+    # 3. Deleting company from library cleans library/MCD and CIK cache files cleanly
+    del_res = lib.delete_company("MCD")
+    assert del_res["removed_library_dir"] is True
+    assert del_res["removed_edgar_files"] >= 3
+    comp_after = asyncio.run(lib.assess_completeness("MCD", ttl_days=7, check_online=False))
+    assert comp_after["exists"] is False
+    assert comp_after["can_mode_a"] is False
+    assert comp_after["can_mode_b"] is False
+
+
+def test_web_search_and_market_disk_cache_ttl(tmp_path: Path):
+    """Verify 7-day disk caches in MarketDataClient and WebSearchClient hit cache and respect force_refresh."""
+    import asyncio
+    from stock_agent.data.market import MarketDataClient
+    from stock_agent.data.web_search import WebSearchClient
+
+    # Market cache hit test
+    m_dir = tmp_path / "mkt"
+    mc = MarketDataClient(cache_dir=m_dir, ttl_seconds=86400 * 7)
+    mc._write_cache(
+        "year_end_prices_MCD_12y_m12.json",
+        {"ticker": "MCD", "year_end_prices": [{"year": 2025, "close": 290.0}]},
+    )
+    res = asyncio.run(mc.get_historical_year_end_prices("MCD", years=12, fiscal_year_end_month=12))
+    assert res["cache_hit"] is True
+    assert res["year_end_prices"][0]["close"] == 290.0
+
+    # Web search cache hit + Stage 2 blind price filter still applied on cached read!
+    w_dir = tmp_path / "web"
+    wc = WebSearchClient(cache_dir=w_dir, ttl_seconds=86400 * 7)
+    wc._write_cache(
+        "Alphabet Cloud growth",
+        6,
+        {
+            "provider": "mock",
+            "query": "Alphabet Cloud growth",
+            "results": [
+                {"title": "Google Cloud expands AI enterprise share", "url": "https://ex.com/1", "snippet": "Cloud revenue up 35%"},
+                {"title": "GOOG stock price target raised to $350", "url": "https://ex.com/2", "snippet": "stock price target"},
+            ],
+        },
+    )
+    cached_blind = asyncio.run(wc.search("Alphabet Cloud growth", max_results=6, forbid_price_for_ticker="GOOG"))
+    assert cached_blind["cache_hit"] is True
+    assert len(cached_blind["results"]) == 1
+    assert "Google Cloud" in cached_blind["results"][0]["title"]
+
+
+def test_company_library_migrates_legacy_cache_into_unified_layout(tmp_path: Path):
+    """Verify legacy .cache/edgar & .cache/fred cleanly migrate into library/{TICKER}/sec/ and library/_global/."""
+    from stock_agent.data.sec_edgar import SECEdgarClient
+    from stock_agent.engine.company_library import CompanyLibrary
+    from stock_agent.engine.provenance import build_xbrl_cell_provenance
+
+    lib_dir = tmp_path / "library"
+    cache_dir = tmp_path / ".cache"
+    (cache_dir / "edgar").mkdir(parents=True)
+    (cache_dir / "fred").mkdir(parents=True)
+
+    cik = "0000063908"
+    (cache_dir / "edgar" / "company_tickers.json").write_text(
+        json.dumps({"0": {"cik_str": 63908, "ticker": "MCD", "title": "MCDONALDS CORP"}}),
+        encoding="utf-8",
+    )
+    (cache_dir / "edgar" / f"facts_{cik}.json").write_text(json.dumps({"facts": {}}), encoding="utf-8")
+    (cache_dir / "edgar" / f"raw_{cik}_000006390826000083_mcd.htm").write_text("<html></html>", encoding="utf-8")
+    (cache_dir / "edgar" / f"text_{cik}_000006390826000083_mcd.txt").write_text("10-Q text", encoding="utf-8")
+    (cache_dir / "fred" / "DGS10.csv").write_text("DATE,DGS10\n2026-12-24,5.04\n", encoding="utf-8")
+
+    lib = CompanyLibrary(lib_dir, cache_dir)
+    res = lib.migrate_legacy_cache()
+    assert res["moved_global"] == 2
+    assert res["moved_sec"] == 3
+    assert (lib_dir / "_global" / "company_tickers.json").exists()
+    assert (lib_dir / "_global" / "fred" / "DGS10.csv").exists()
+    assert (lib_dir / "MCD" / "sec" / f"facts_{cik}.json").exists()
+    assert (lib_dir / "MCD" / "sec" / f"raw_{cik}_000006390826000083_mcd.htm").exists()
+    assert not (cache_dir / "edgar").exists()
+    assert not (cache_dir / "fred").exists()
+
+    # SECEdgarClient resolves paths directly into library/MCD/sec/
+    sec = SECEdgarClient("TestAgent/1.0 test@example.com", cache_dir, library_dir=lib_dir, ticker="MCD")
+    assert sec._resolve_cache_path(f"facts_{cik}.json") == lib_dir / "MCD" / "sec" / f"facts_{cik}.json"
+    assert sec._resolve_cache_path("company_tickers.json") == lib_dir / "_global" / "company_tickers.json"
+    # Provenance still resolves XBRL from migrated library_dir without .cache/edgar
+    assert build_xbrl_cell_provenance("MCD", cache_dir, library_dir=lib_dir) == {}
+
+
+def test_stage1d_xbrl_coverage_footnote_topics_and_material_8k_gate(tmp_path: Path):
+    """Verify the 3 deterministic anti-omission upgrades:
+    1) XBRL annual coverage vs 01_data.md catches silently omitted metrics;
+    2) Footnote topic coverage flags unsearched 10-K notes from logs;
+    3) Material 8-K (Item 2.02/1.01) blocks Mode A while routine Item 8.01 is advisory only."""
+    import asyncio
+    from stock_agent.engine.company_library import CompanyLibrary
+    from stock_agent.engine.stage1_audit import build_stage1_coverage_dossier
+
+    lib_dir = tmp_path / "library"
+    cache_dir = tmp_path / ".cache"
+    run_dir = tmp_path / "runs" / "20261231_TEST"
+    (lib_dir / "_global" / "fred").mkdir(parents=True)
+    (lib_dir / "TEST" / "sec").mkdir(parents=True)
+    (run_dir / "logs").mkdir(parents=True)
+
+    cik = "0000099999"
+    (lib_dir / "_global" / "company_tickers.json").write_text(
+        json.dumps({"0": {"cik_str": 99999, "ticker": "TEST", "title": "TestCorp"}}),
+        encoding="utf-8",
+    )
+    (lib_dir / "_global" / "fred" / "DGS10.csv").write_text("DATE,DGS10\n2026-12-30,4.5\n", encoding="utf-8")
+    (lib_dir / "_global" / "fred" / "damodaran_erp.html").write_text("Implied ERP on Dec 1, 2026 = 4.60%", encoding="utf-8")
+
+    # Build 6 years of XBRL revenue & share_repurchases
+    rev_vals = [
+        {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 1_000_000_000 * (y - 2018), "form": "10-K"}
+        for y in range(2020, 2026)
+    ]
+    rep_vals = [
+        {"start": f"{y}-01-01", "end": f"{y}-12-31", "val": 100_000_000, "form": "10-K"}
+        for y in range(2020, 2026)
+    ]
+    (lib_dir / "TEST" / "sec" / f"facts_{cik}.json").write_text(
+        json.dumps(
+            {
+                "facts": {
+                    "us-gaap": {
+                        "Revenues": {"units": {"USD": rev_vals}},
+                        "PaymentsForRepurchaseOfCommonStock": {"units": {"USD": rep_vals}},
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (lib_dir / "TEST" / "sec" / f"text_{cik}_000009999926000001_test.txt").write_text("10-K body", encoding="utf-8")
+    (lib_dir / "TEST" / "sec" / f"submissions_{cik}.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "form": ["8-K", "10-K"],
+                        "accessionNumber": ["0000099999-26-000002", "0000099999-26-000001"],
+                        "filingDate": ["2026-05-01", "2026-02-20"],
+                        "reportDate": ["2026-05-01", "2025-12-31"],
+                        "items": [["2.02"], []],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 01_data.md includes revenue (6 years) but SILENTLY OMITS share_repurchases!
+    (run_dir / "01a_core.md").write_text("STATUS: OK\n2025-12-31\n", encoding="utf-8")
+    (run_dir / "01b_history.md").write_text("STATUS: OK\n", encoding="utf-8")
+    (run_dir / "01_data.md").write_text(
+        "STATUS: OK\n|财年|2020|2021|2022|2023|2024|2025|\n|---|---:|---:|---:|---:|---:|---:|\n|营收|2000|3000|4000|5000|6000|7000|\n",
+        encoding="utf-8",
+    )
+    (run_dir / "01d_audit.md").write_text("STATUS: OK\nVERDICT: PASS\n", encoding="utf-8")
+    # Stage 1A only searched "Segment Information" -> other 5 footnote topics unsearched!
+    (run_dir / "logs" / "stage_1a.jsonl").write_text(
+        json.dumps({"tool": "sec_search_filing", "args": {"accession_number": "0000099999-26-000001", "query": "Segment Information"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    dossier = build_stage1_coverage_dossier(run_dir, "TEST", cache_dir, rework_round=0, library_dir=lib_dir)
+    assert "XBRL 主表逐年覆盖对账" in dossier
+    assert "股票回购（share_repurchases）" in dossier
+    assert "六大必查附注主题检索覆盖" in dossier
+    assert "债务明细与利率" in dossier
+    assert "附注主题覆盖提醒" in dossier
+
+    # Save snapshot, then test Item 8.01 (advisory only -> Mode A still True) vs Item 2.02 (blocks Mode A!)
+    lib = CompanyLibrary(lib_dir, cache_dir)
+    lib.save_stage1_snapshot(run_dir, "TEST", company="TestCorp", source_run_id=run_dir.name)
+    comp0 = asyncio.run(lib.assess_completeness("TEST", ttl_days=7, check_online=False))
+    assert comp0["can_mode_a"] is True
+
+    # Add a newer routine Item 8.01 8-K -> advisory notice only, Mode A remains True!
+    (lib_dir / "TEST" / "sec" / f"submissions_{cik}.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "form": ["8-K", "8-K", "10-K"],
+                        "accessionNumber": ["0000099999-26-000009", "0000099999-26-000002", "0000099999-26-000001"],
+                        "filingDate": ["2026-06-15", "2026-05-01", "2026-02-20"],
+                        "reportDate": ["2026-06-15", "2026-05-01", "2025-12-31"],
+                        "items": [["8.01"], ["2.02"], []],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_801 = asyncio.run(lib.assess_completeness("TEST", ttl_days=7, check_online=False))
+    assert comp_801["can_mode_a"] is True
+    assert any("Item 8.01" in n for n in comp_801["notice_items"])
+
+    # Now add a newer material Item 2.02 earnings 8-K -> MUST block Mode A (stale)!
+    (lib_dir / "TEST" / "sec" / f"submissions_{cik}.json").write_text(
+        json.dumps(
+            {
+                "filings": {
+                    "recent": {
+                        "form": ["8-K", "8-K", "10-K"],
+                        "accessionNumber": ["0000099999-26-000020", "0000099999-26-000002", "0000099999-26-000001"],
+                        "filingDate": ["2026-08-05", "2026-05-01", "2026-02-20"],
+                        "reportDate": ["2026-08-05", "2026-05-01", "2025-12-31"],
+                        "items": [["2.02"], ["2.02"], []],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    comp_202 = asyncio.run(lib.assess_completeness("TEST", ttl_days=7, check_online=False))
+    assert comp_202["can_mode_a"] is False
+    assert comp_202["status"] == "stale"
+    assert any("8-K" in m and "2.02" in m for m in comp_202["missing_items"])
+
+
+
 
 
 

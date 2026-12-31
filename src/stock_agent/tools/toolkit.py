@@ -16,6 +16,7 @@ from stock_agent.data.fred import FREDClient
 from stock_agent.data.market import MarketDataClient
 from stock_agent.data.sec_edgar import SECEdgarClient
 from stock_agent.data.web_search import WebSearchClient
+from stock_agent.engine.company_library import CompanyLibrary
 from stock_agent.engine.stages import STAGES, detect_market_leak
 
 
@@ -421,17 +422,47 @@ class StageToolkit:
         ticker: str,
         run_dir: Path,
         settings: Settings,
+        *,
+        data_mode: str = "local_raw",
+        library: CompanyLibrary | None = None,
     ) -> None:
         self.stage_id = stage_id
         self.spec = STAGES[stage_id]
         self.ticker = ticker.upper()
         self.run_dir = run_dir
         self.settings = settings
+        self.data_mode = data_mode
+        self.library = library or CompanyLibrary(settings.library_dir, settings.cache_dir)
 
-        self.sec = SECEdgarClient(settings.sec_user_agent, settings.cache_dir)
-        self.fred = FREDClient(settings.cache_dir, api_key=settings.fred_api_key)
-        self.market = MarketDataClient()
-        self.web = WebSearchClient(settings.tavily_api_key)
+        ttl_sec = max(1, int(getattr(settings, "data_ttl_days", 7))) * 86400
+        force = data_mode == "force_online"
+
+        self.sec = SECEdgarClient(
+            settings.sec_user_agent,
+            settings.cache_dir,
+            library_dir=self.library.library_dir,
+            ticker=self.ticker,
+            metadata_ttl_seconds=ttl_sec,
+            force_refresh=force,
+        )
+        self.fred = FREDClient(
+            settings.cache_dir,
+            api_key=settings.fred_api_key,
+            library_dir=self.library.library_dir,
+            default_ttl_seconds=ttl_sec,
+            force_refresh=force,
+        )
+        self.market = MarketDataClient(
+            cache_dir=self.library.market_raw_dir(self.ticker),
+            ttl_seconds=ttl_sec,
+            force_refresh=force,
+        )
+        self.web = WebSearchClient(
+            settings.tavily_api_key,
+            cache_dir=self.library.web_raw_dir(self.ticker),
+            ttl_seconds=ttl_sec,
+            force_refresh=force,
+        )
 
         self.written_artifacts: dict[str, str] = {}
         self.warnings: list[str] = []

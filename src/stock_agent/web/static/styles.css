@@ -1841,3 +1841,131 @@ html, body {
 .dag-chg-tag.bull { background: #dcfce7; color: #15803d; border: 1px solid #86efac; }
 .dag-node.sc-changed-bear { box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.28); }
 .dag-node.sc-changed-bull { box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.28); }
+
+
+/* ============================================================
+   Local Company Library Modal & New Run Data Mode Selector
+   ============================================================ */
+.sidebar-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.new-run-lib-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.new-run-lib-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.mode-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mode-radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid #cbd5e1;
+  border-radius: 7px;
+  background: #ffffff;
+  cursor: pointer;
+  transition: border-color 0.12s, background-color 0.12s;
+}
+.mode-radio-card:hover { border-color: #2563eb; background: #f8fbff; }
+.mode-radio-card.disabled { opacity: 0.58; }
+.mode-radio-card input[type="radio"] { margin-top: 3px; flex-shrink: 0; }
+.mode-radio-title { font-size: 12px; font-weight: 700; color: #0f172a; display: flex; align-items: center; gap: 6px; }
+.mode-radio-desc { font-size: 11px; color: #64748b; margin-top: 2px; line-height: 1.4; }
+
+.lib-modal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lib-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+.lib-card {
+  border: 1px solid #e2e8f0;
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lib-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lib-card-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lib-ticker {
+  font-family: var(--mono);
+  font-weight: 800;
+  font-size: 14px;
+  color: #1447a6;
+}
+.lib-company { font-weight: 600; font-size: 13px; color: #0f172a; }
+.lib-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lib-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: #475569;
+}
+.lib-missing-box {
+  font-size: 11px;
+  color: #b45309;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+.ws-mode-select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: #ffffff;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ws-mode-select:focus {
+  outline: none;
+  border-color: var(--primary);
+}

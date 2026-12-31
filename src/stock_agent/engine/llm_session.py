@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import httpx
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError
 
+LLM_CONNECT_TIMEOUT_S = 30.0
+LLM_FIRST_BYTE_TIMEOUT_S = 150.0   # Reasoning models may think before emitting first token
+LLM_STREAM_IDLE_TIMEOUT_S = 120.0  # Detect mid-stream TCP/proxy stalls promptly
+LLM_TURN_TOTAL_TIMEOUT_S = 360.0   # Hard wall-clock ceiling for a single turn
+
 from stock_agent.config import Settings
+from stock_agent.engine.company_library import CompanyLibrary
 from stock_agent.engine.pre_stage4_audit import PreStage4AuditResult, run_pre_stage4_audit
 from stock_agent.engine.stage1_audit import build_stage1_coverage_dossier
 from stock_agent.engine.stages import STAGES, render_stage_prompt
@@ -60,6 +68,8 @@ class IsolatedStageSession:
         company_overrides: str = "",
         rework_feedback: str = "",
         rework_round: int = 0,
+        data_mode: str = "local_raw",
+        library: CompanyLibrary | None = None,
         max_turns: int = 32,
         on_event: EventCallback | None = None,
     ) -> None:
@@ -74,6 +84,8 @@ class IsolatedStageSession:
         self.company_overrides = company_overrides
         self.rework_feedback = rework_feedback
         self.rework_round = rework_round
+        self.data_mode = data_mode
+        self.library = library
         self.max_turns = max_turns
         self.on_event = on_event
 
@@ -136,6 +148,8 @@ class IsolatedStageSession:
             ticker=self.ticker,
             run_dir=self.run_dir,
             settings=self.settings,
+            data_mode=self.data_mode,
+            library=self.library,
         )
 
         audit_banner = ""
@@ -145,6 +159,7 @@ class IsolatedStageSession:
                 ticker=self.ticker,
                 cache_dir=self.settings.cache_dir,
                 rework_round=self.rework_round,
+                library_dir=self.library.library_dir if self.library else self.settings.library_dir,
             )
         elif self.rework_feedback.strip():
             # Targeted 1-round Stage 1D rework pass: attach feedback + prior draft so good data isn't lost
@@ -174,19 +189,52 @@ class IsolatedStageSession:
             audit_banner = audit.prompt_banner
             toolkit.pre_stage4_audit_passed = True
 
+        if self.stage_id in ("1a", "1b") and self.library is not None:
+            comp = await self.library.assess_completeness(
+                self.ticker,
+                ttl_days=self.settings.data_ttl_days,
+                check_online=False,
+            )
+            if self.data_mode == "force_online":
+                lib_note = (
+                    f"[本地资料库模式：强制联网刷新 (模式 C)] 所有 SEC 元数据、同业、利率与网页检索均将联网拉取最新数据并更新本地资料库 `library/{self.ticker}/`。"
+                )
+            elif comp.get("can_mode_b"):
+                miss_str = "；".join(comp.get("missing_items") or []) or "核心原料完整"
+                lib_note = (
+                    f"[本地资料库模式：本地原料优先 (模式 B，第三方数据有效期 {self.settings.data_ttl_days} 天)] "
+                    f"本地已存在 {self.ticker} 的 SEC XBRL 与 {comp['checks'].get('sec_text_count', 0)} 份法定文件原文（覆盖至 {comp.get('latest_period_end') or '见文件'}）。"
+                    f"调用工具时系统会自动优先命中本地有效缓存，无需重复下载；缺失或过期项（{miss_str}）将自动增量联网补齐。"
+                )
+            else:
+                lib_note = (
+                    f"[本地资料库模式：首次抓取/补全] 本地尚无完整的 {self.ticker} 原始资料，调用工具拉取的数据会自动归档到 `library/{self.ticker}/` 供后续复用。"
+                )
+            audit_banner = (audit_banner + "\n\n" + lib_note).strip() if audit_banner else lib_note
+
         messages = self.build_initial_messages(extra_audit_banner=audit_banner)
         tools = toolkit.openai_tools()
 
         client = AsyncOpenAI(
             api_key=self.settings.llm_api_key,
             base_url=self.settings.llm_base_url,
-            timeout=600.0,
-            max_retries=3,
+            timeout=httpx.Timeout(
+                connect=LLM_CONNECT_TIMEOUT_S,
+                read=LLM_FIRST_BYTE_TIMEOUT_S,
+                write=60.0,
+                pool=30.0,
+            ),
+            max_retries=0,  # Route all retries through _call_completion_with_retry with UI logs
         )
 
         log_dir = self.run_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         transcript_path = log_dir / f"stage_{self.stage_id}.jsonl"
+        if transcript_path.exists() and transcript_path.stat().st_size > 0:
+            prev_idx = 1
+            while (log_dir / f"stage_{self.stage_id}_prev_{prev_idx}.jsonl").exists():
+                prev_idx += 1
+            transcript_path.rename(log_dir / f"stage_{self.stage_id}_prev_{prev_idx}.jsonl")
         transcript_path.write_text("", encoding="utf-8")
 
         def _append_log(record: dict[str, Any]) -> None:
@@ -334,14 +382,29 @@ class IsolatedStageSession:
         client: AsyncOpenAI,
         kwargs: dict[str, Any],
         max_attempts: int = 4,
+        *,
+        first_byte_timeout_s: float = LLM_FIRST_BYTE_TIMEOUT_S,
+        idle_timeout_s: float = LLM_STREAM_IDLE_TIMEOUT_S,
+        turn_timeout_s: float = LLM_TURN_TOTAL_TIMEOUT_S,
     ) -> tuple[str, list[dict[str, Any]], tuple[int, int, int]]:
-        """Stream chat completion to prevent CDN/proxy idle timeouts, with automatic retry."""
+        """Stream chat completion with first-byte, per-chunk idle, and total-turn stall protection."""
         req_kwargs = dict(kwargs)
         last_exc: Exception | None = None
 
         for attempt in range(1, max_attempts + 1):
+            resp: Any = None
             try:
-                resp = await client.chat.completions.create(**req_kwargs)
+                turn_start = time.monotonic()
+                try:
+                    resp = await asyncio.wait_for(
+                        client.chat.completions.create(**req_kwargs),
+                        timeout=first_byte_timeout_s,
+                    )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(
+                        f"等待模型首字节响应超时（>{first_byte_timeout_s:.0f}s）"
+                    ) from exc
+
                 # Non-streaming response (e.g., unit test mocks or fallback)
                 if not hasattr(resp, "__aiter__"):
                     msg = resp.choices[0].message
@@ -368,7 +431,28 @@ class IsolatedStageSession:
                 tool_map: dict[int, dict[str, Any]] = {}
                 usage = (0, 0, 0)
 
-                async for chunk in resp:
+                aiter = resp.__aiter__()
+                while True:
+                    elapsed = time.monotonic() - turn_start
+                    remaining_turn = turn_timeout_s - elapsed
+                    if remaining_turn <= 0:
+                        raise TimeoutError(
+                            f"单轮流式推理总耗时超过 {turn_timeout_s:.0f}s，主动断开重连"
+                        )
+                    wait_chunk_s = min(idle_timeout_s, remaining_turn)
+                    try:
+                        chunk = await asyncio.wait_for(aiter.__anext__(), timeout=wait_chunk_s)
+                    except StopAsyncIteration:
+                        break
+                    except asyncio.TimeoutError as exc:
+                        if remaining_turn <= idle_timeout_s:
+                            raise TimeoutError(
+                                f"单轮流式推理总耗时超过 {turn_timeout_s:.0f}s，主动断开重连"
+                            ) from exc
+                        raise TimeoutError(
+                            f"流式响应空闲超时（超过 {idle_timeout_s:.0f}s 未收到新数据，疑似中转站假死）"
+                        ) from exc
+
                     if getattr(chunk, "usage", None):
                         u = chunk.usage
                         usage = (
@@ -419,20 +503,28 @@ class IsolatedStageSession:
                     continue
 
                 is_transient = isinstance(
-                    exc, (APIConnectionError, APITimeoutError, InternalServerError)
+                    exc, (APIConnectionError, APITimeoutError, InternalServerError, TimeoutError, asyncio.TimeoutError)
                 ) or any(
                     k in err_lower
-                    for k in ("connection", "timeout", "remoteprotocol", "incomplete chunked", "reset by peer", "502", "503", "504")
+                    for k in ("connection", "timeout", "超时", "remoteprotocol", "incomplete chunked", "reset by peer", "502", "503", "504")
                 )
                 if is_transient and attempt < max_attempts:
                     wait_s = 3 * attempt
                     await self._emit(
                         "warning",
-                        message=f"网络波动（{type(exc).__name__}: {exc}），{wait_s}s 后进行第 {attempt + 1}/{max_attempts} 次重试...",
+                        message=f"上游接口波动/假死（{type(exc).__name__}: {exc}），{wait_s}s 后进行第 {attempt + 1}/{max_attempts} 次重连...",
                     )
                     await asyncio.sleep(wait_s)
                     continue
                 raise
+            finally:
+                if resp is not None and hasattr(resp, "close"):
+                    try:
+                        maybe_coro = resp.close()
+                        if asyncio.iscoroutine(maybe_coro):
+                            await maybe_coro
+                    except Exception:
+                        pass
 
         assert last_exc is not None
         raise last_exc

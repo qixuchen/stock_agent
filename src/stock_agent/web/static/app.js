@@ -788,7 +788,7 @@ function renderRunsList() {
     btn.addEventListener("click", async (e) => {
       e.stopPropagation();
       const id = btn.dataset.delRun;
-      if (!confirm(`确定删除分析任务 ${id} 及其全部产物吗？`)) return;
+      if (!confirm(`确定删除分析任务 ${id} 吗？\n\n注：仅删除本次分析报告与运行记录，本地公司资料库（已下载的 SEC 财报与核验快照）仍会保留。`)) return;
       await api(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (state.currentRunId === id) {
         state.currentRunId = null;
@@ -863,6 +863,11 @@ function renderHeader() {
 
   const primaryBtn = $("#btn-primary-action");
   const cancelBtn = $("#btn-cancel-run");
+  const modeSel = $("#ws-data-mode");
+  if (modeSel) {
+    modeSel.value = r.data_mode || "local_raw";
+    modeSel.disabled = Boolean(r.is_running || r.pipeline_status === "running");
+  }
 
   if (r.is_running || r.pipeline_status === "running") {
     primaryBtn.classList.add("hidden");
@@ -889,7 +894,14 @@ function renderHeader() {
       primaryBtn.textContent = "下载 04_report.md";
       primaryBtn.dataset.action = "download_report";
     } else {
-      primaryBtn.textContent = "运行 1A → 1D（至检查点 1）";
+      const dm = r.data_mode || "local_raw";
+      if (dm === "fast_reuse") {
+        primaryBtn.textContent = "⚡ 模式 A 极速复用（至检查点 1）";
+      } else if (dm === "force_online") {
+        primaryBtn.textContent = "运行 1A → 1D（模式 C 强制联网）";
+      } else {
+        primaryBtn.textContent = "运行 1A → 1D（至检查点 1）";
+      }
       primaryBtn.dataset.action = "phase_1";
     }
   }
@@ -2005,9 +2017,11 @@ async function saveStage3Config() {
 
 async function startPipeline(action, stageId = null) {
   try {
+    const modeSel = $("#ws-data-mode");
+    const dataMode = modeSel ? modeSel.value : (state.currentRun && state.currentRun.data_mode) || "local_raw";
     await api(`/api/runs/${encodeURIComponent(state.currentRunId)}/start`, {
       method: "POST",
-      body: JSON.stringify({ action, stage_id: stageId }),
+      body: JSON.stringify({ action, stage_id: stageId, data_mode: dataMode }),
     });
     showToast("已启动后台执行...");
     await refreshCurrentRun();
@@ -2078,18 +2092,41 @@ function appendLogEvent(evt) {
   } else if (evt.type === "tool_result") {
     title = `↳ ${evt.tool} 返回`;
     body = evt.output_preview || "";
+  } else if (evt.type === "library_check") {
+    cls += evt.can_mode_a ? " ok" : "";
+    title = `📚 本地资料库完整度体检 (${evt.ticker || ""})`;
+    body = evt.can_mode_a
+      ? `完整且最新（覆盖至 ${evt.latest_period_end || "最新财报"}），启用模式 A 极速复用`
+      : `未通过模式 A 完整度门槛：${(evt.missing_items || []).join("；")}`;
+  } else if (evt.type === "library_fallback") {
+    title = `↩ 自动回退至模式 B（本地原料增量补齐）`;
+    body = evt.reason || "";
+  } else if (evt.type === "library_saved") {
+    cls += " ok";
+    title = `📚 已归档至本地公司资料库 (${evt.ticker || ""})`;
+    body = `覆盖至 ${evt.latest_period_end || "最新财报"} · 文件: ${(evt.files || []).join(", ")}`;
   } else if (evt.type === "stage_complete") {
     cls += " ok";
-    title = `✓ 阶段 ${String(evt.stage).toUpperCase()} 完成`;
+    title = evt.reused_library
+      ? `✓ 阶段 1 极速复用完成（已刷新实时股价 ${evt.trade_date || ""}）`
+      : `✓ 阶段 ${String(evt.stage).toUpperCase()} 完成`;
     body = `产物: ${(evt.written_files || []).join(", ")} | Tokens: ${evt.tokens || 0}`;
   } else if (evt.type === "stage_error") {
     cls += " err";
     title = `✕ 阶段 ${String(evt.stage).toUpperCase()} 出错`;
     body = evt.error || "";
+  } else if (evt.type === "warning") {
+    cls += " err";
+    title = `⚠️ 上游接口波动 / 自动重连 (${String(evt.stage || "SYS").toUpperCase()})`;
+    body = evt.message || "";
   } else if (evt.type === "stage1_rework_triggered") {
     cls += " err";
-    title = `↩ 阶段 1D 质检触发返工（第 ${evt.round || 1} 轮，最多 1 轮）`;
+    title = `↩ 阶段 1D 质检触发返工（第 ${evt.round || 1} 轮，条件式最多 2 轮）`;
     body = `打回目标: ${(evt.targets || []).map((s) => String(s).toUpperCase()).join(", ")} | 执行路径: ${(evt.rework_sequence || []).map((s) => String(s).toUpperCase()).join(" → ")}`;
+  } else if (evt.type === "stage1_rework_skipped") {
+    cls += " ok";
+    title = `✓ 跳过第 ${evt.round || 2} 轮返工（确定性硬检查全通过）`;
+    body = evt.reason || "";
   } else if (evt.type === "pipeline_paused") {
     cls += evt.status === "blocked" ? " err" : " ok";
     title = `◆ 流水线状态：${(PIPELINE_STATUS_LABELS[evt.status] || {}).text || evt.status}`;
@@ -2132,15 +2169,177 @@ async function openSettingsModal() {
   $("#set-m-3").value = s.llm_model_stage_3 || "";
   $("#set-m-4").value = s.llm_model_stage_4 || "";
   $("#set-tavily-key").value = s.tavily_api_key_masked || "";
+  const ttlEl = $("#set-data-ttl-days");
+  if (ttlEl) ttlEl.value = String(s.data_ttl_days || 7);
   openModal("modal-settings");
+}
+
+/* Local Company Library Modal & New-Run Ticker Completeness Probe */
+let _tickerProbeTimer = null;
+
+async function probeTickerLibrary(tickerRaw) {
+  const sym = (tickerRaw || "").trim().toUpperCase();
+  const badge = $("#new-run-lib-badge");
+  const hint = $("#new-run-lib-hint");
+  const fastRadio = document.querySelector('input[name="new-data-mode"][value="fast_reuse"]');
+  const rawRadio = document.querySelector('input[name="new-data-mode"][value="local_raw"]');
+  const fastCard = $("#mode-card-fast");
+  if (!badge || !hint) return;
+  if (!sym) {
+    badge.className = "badge badge-muted";
+    badge.textContent = "输入代码后自动体检";
+    hint.textContent = "支持本地资料库解耦复用；删除分析任务不会删除已下载的公司资料。";
+    return;
+  }
+  badge.className = "badge badge-muted";
+  badge.textContent = "体检本地资料...";
+  try {
+    const info = await api(`/api/library/${encodeURIComponent(sym)}?check_online=false`);
+    if (info.can_mode_a) {
+      badge.className = "badge badge-ok";
+      badge.textContent = `✅ 本地资料齐全（截至 ${info.latest_period_end || "最新"} · ${info.disk_mb}MB）`;
+      hint.textContent = `默认使用模式 B（本地原料重跑 1A→1D 含质检）；如需跳过阶段 1，可手动切到模式 A 极速复用（~2秒直达检查点 1）。`;
+      if (rawRadio) rawRadio.checked = true;
+      if (fastCard) fastCard.classList.remove("disabled");
+    } else if (info.can_mode_b) {
+      badge.className = "badge badge-cp";
+      badge.textContent = info.status === "stale" ? "🔄 本地资料已过期/需增量更新" : `⚠️ 仅原始财报（${info.disk_mb}MB）`;
+      hint.textContent = `未满足模式 A（${(info.missing_items || []).join("；")}），推荐模式 B 复用本地 SEC 原文并仅补齐缺失/过期项。`;
+      if (rawRadio) rawRadio.checked = true;
+      if (fastCard) fastCard.classList.add("disabled");
+    } else {
+      badge.className = "badge badge-muted";
+      badge.textContent = "首次抓取（本地无资料）";
+      hint.textContent = "阶段 1 完成后会自动归档到本地资料库，后续删除分析任务仍可复用。";
+      if (rawRadio) rawRadio.checked = true;
+      if (fastCard) fastCard.classList.add("disabled");
+    }
+  } catch {
+    badge.className = "badge badge-muted";
+    badge.textContent = "本地体检不可用";
+  }
+}
+
+async function openLibraryModal() {
+  openModal("modal-library");
+  await renderLibraryModal();
+}
+
+async function renderLibraryModal() {
+  const listEl = $("#library-list");
+  const ttlEl = $("#lib-ttl-summary");
+  listEl.innerHTML = '<div class="empty-hint">正在扫描本地公司资料库...</div>';
+  try {
+    const res = await api("/api/library");
+    const ttl = res.ttl_days || 7;
+    if (ttlEl) {
+      ttlEl.textContent = `第三方/网页/利率资料自动有效期：${ttl} 天（可在设置中修改）。删除分析任务不会删除此处资料。`;
+    }
+    const items = res.companies || [];
+    if (!items.length) {
+      listEl.innerHTML = '<div class="empty-hint">本地资料库为空。运行任意公司阶段 1 后会自动归档到这里。</div>';
+      return;
+    }
+    const statusBadge = (c) => {
+      if (c.status === "complete") return '<span class="badge badge-ok">✅ 齐全 · 支持模式 A 极速复用</span>';
+      if (c.status === "stale") return '<span class="badge badge-cp">🔄 已过期 / 有新财报</span>';
+      return '<span class="badge badge-muted">⚠️ 仅原始财报 · 支持模式 B</span>';
+    };
+    listEl.innerHTML = items
+      .map((c) => {
+        const chk = c.checks || {};
+        const ageTxt = c.snapshot_age_days != null ? `快照 ${c.snapshot_age_days} 天前` : "尚无阶段 1 快照";
+        const missHtml = (c.missing_items || []).length
+          ? `<div class="lib-missing-box">待补项：${escapeHtml(c.missing_items.join("；"))}</div>`
+          : "";
+        const noticeHtml = (c.notice_items || []).length
+          ? `<div class="lib-missing-box" style="color:#1e40af;background:#eff6ff;border-color:#bfdbfe;">${escapeHtml(c.notice_items.join("；"))}</div>`
+          : "";
+        return `
+          <div class="lib-card" data-lib-ticker="${escapeHtml(c.ticker)}">
+            <div class="lib-card-head">
+              <div class="lib-card-title">
+                <span class="lib-ticker">${escapeHtml(c.ticker)}</span>
+                <span class="lib-company">${escapeHtml(c.company)}</span>
+                ${statusBadge(c)}
+              </div>
+              <div class="lib-card-actions">
+                <button class="btn btn-secondary btn-xs" data-lib-check="${escapeHtml(c.ticker)}" type="button">联网检查最新财报</button>
+                <button class="btn btn-danger btn-xs" data-lib-delete="${escapeHtml(c.ticker)}" type="button">删除资料</button>
+              </div>
+            </div>
+            <div class="lib-meta-row">
+              <span>财报期：<strong>${escapeHtml(c.latest_period_end || "未知")}</strong></span>
+              <span>SEC 原文：${chk.sec_text_count || 0} 份</span>
+              <span>${escapeHtml(ageTxt)}</span>
+              <span>占用空间：${c.disk_mb} MB</span>
+            </div>
+            ${missHtml}
+            ${noticeHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-lib-check]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sym = btn.dataset.libCheck;
+        btn.disabled = true;
+        btn.textContent = "检查中...";
+        try {
+          const info = await api(`/api/library/${encodeURIComponent(sym)}/check`, { method: "POST" });
+          showToast(
+            info.can_mode_a
+              ? `${sym} 联网核对通过：无更新财报，支持模式 A 极速复用`
+              : `${sym} 联网核对完成：${(info.missing_items || []).join("；") || info.status}`,
+            4200
+          );
+          await renderLibraryModal();
+        } catch (err) {
+          showToast(`检查失败：${err.message}`, 4000);
+          btn.disabled = false;
+          btn.textContent = "联网检查最新财报";
+        }
+      });
+    });
+
+    listEl.querySelectorAll("[data-lib-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const sym = btn.dataset.libDelete;
+        if (!confirm(`确定删除 ${sym} 的全部本地资料库与 SEC 财报缓存吗？\n\n注：不会删除左侧已有的历史分析报告，但下次分析 ${sym} 时需要重新联网下载资料。`)) return;
+        await api(`/api/library/${encodeURIComponent(sym)}`, { method: "DELETE" });
+        showToast(`已删除 ${sym} 的本地公司资料`);
+        await renderLibraryModal();
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-hint">加载失败：${escapeHtml(err.message)}</div>`;
+  }
 }
 
 /* Event Bindings */
 document.addEventListener("DOMContentLoaded", () => {
   init().catch((e) => showToast(`初始化失败：${e.message}`, 4000));
 
-  $("#btn-new-run").addEventListener("click", () => openModal("modal-new-run"));
-  $("#btn-empty-new").addEventListener("click", () => openModal("modal-new-run"));
+  $("#btn-new-run").addEventListener("click", () => {
+    openModal("modal-new-run");
+    probeTickerLibrary($("#new-ticker").value);
+  });
+  $("#btn-empty-new").addEventListener("click", () => {
+    openModal("modal-new-run");
+    probeTickerLibrary($("#new-ticker").value);
+  });
+  $("#btn-open-library").addEventListener("click", openLibraryModal);
+  $("#btn-lib-refresh-all").addEventListener("click", renderLibraryModal);
+  const wsModeSel = $("#ws-data-mode");
+  if (wsModeSel) {
+    wsModeSel.addEventListener("change", () => {
+      if (state.currentRun) {
+        state.currentRun.data_mode = wsModeSel.value;
+        renderHeader();
+      }
+    });
+  }
   $("#btn-open-settings").addEventListener("click", openSettingsModal);
   $("#btn-empty-settings").addEventListener("click", openSettingsModal);
 
@@ -2148,17 +2347,30 @@ document.addEventListener("DOMContentLoaded", () => {
     btn.addEventListener("click", () => closeModal(btn.dataset.close));
   });
 
+  $("#new-ticker").addEventListener("input", () => {
+    clearTimeout(_tickerProbeTimer);
+    _tickerProbeTimer = setTimeout(() => probeTickerLibrary($("#new-ticker").value), 260);
+  });
+
   $("#btn-quick-mcd").addEventListener("click", () => {
     $("#new-company").value = "McDonald's";
     $("#new-ticker").value = "MCD";
+    probeTickerLibrary("MCD");
+  });
+  $("#btn-quick-goog").addEventListener("click", () => {
+    $("#new-company").value = "Google";
+    $("#new-ticker").value = "GOOG";
+    probeTickerLibrary("GOOG");
   });
   $("#btn-quick-aapl").addEventListener("click", () => {
     $("#new-company").value = "Apple";
     $("#new-ticker").value = "AAPL";
+    probeTickerLibrary("AAPL");
   });
   $("#btn-quick-msft").addEventListener("click", () => {
     $("#new-company").value = "Microsoft";
     $("#new-ticker").value = "MSFT";
+    probeTickerLibrary("MSFT");
   });
 
   document.querySelectorAll("[data-preset-url]").forEach((btn) => {
@@ -2171,11 +2383,13 @@ document.addEventListener("DOMContentLoaded", () => {
   $("#form-new-run").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
+      const modeEl = document.querySelector('input[name="new-data-mode"]:checked');
       const payload = {
         company: $("#new-company").value.trim(),
         ticker: $("#new-ticker").value.trim().toUpperCase(),
         target_return_pct: parseFloat($("#new-target-return").value || "10"),
         margin_of_safety_pct: parseFloat($("#new-margin-safety").value || "30"),
+        data_mode: modeEl ? modeEl.value : "local_raw",
       };
       const res = await api("/api/runs", { method: "POST", body: JSON.stringify(payload) });
       closeModal("modal-new-run");
@@ -2203,6 +2417,7 @@ document.addEventListener("DOMContentLoaded", () => {
         llm_model_stage_3: $("#set-m-3").value.trim(),
         llm_model_stage_4: $("#set-m-4").value.trim(),
         tavily_api_key: $("#set-tavily-key").value.trim(),
+        data_ttl_days: parseInt($("#set-data-ttl-days").value || "7", 10),
       };
       const updated = await api("/api/settings", { method: "PUT", body: JSON.stringify(payload) });
       updateSettingsIndicator(updated);

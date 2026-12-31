@@ -18,8 +18,17 @@ from stock_agent.engine.stages import STAGE_ORDER
 
 async def _probe_ticker(ticker: str) -> None:
     settings = load_settings()
-    sec = SECEdgarClient(settings.sec_user_agent, settings.cache_dir)
-    fred = FREDClient(settings.cache_dir, api_key=settings.fred_api_key)
+    sec = SECEdgarClient(
+        settings.sec_user_agent,
+        settings.cache_dir,
+        library_dir=settings.library_dir,
+        ticker=ticker,
+    )
+    fred = FREDClient(
+        settings.cache_dir,
+        api_key=settings.fred_api_key,
+        library_dir=settings.library_dir,
+    )
     market = MarketDataClient()
 
     info = await sec.lookup_company(ticker)

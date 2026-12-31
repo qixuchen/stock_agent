@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import statistics
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import yfinance as yf
@@ -259,9 +263,49 @@ def _get_peer_metrics_sync(tickers: list[str]) -> dict[str, Any]:
 
 
 class MarketDataClient:
-    """Async wrapper around yfinance data fetchers."""
+    """Async wrapper around yfinance data fetchers with optional 7-day disk cache for slow-changing data."""
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        ttl_seconds: int = 86400 * 7,
+        force_refresh: bool = False,
+    ) -> None:
+        self.cache_dir = cache_dir
+        self.ttl_seconds = max(60, int(ttl_seconds))
+        self.force_refresh = bool(force_refresh)
+
+    def _read_cache(self, filename: str) -> dict[str, Any] | None:
+        if self.cache_dir is None or self.force_refresh:
+            return None
+        path = self.cache_dir / filename
+        if not path.exists():
+            return None
+        try:
+            if (time.time() - path.stat().st_mtime) < self.ttl_seconds:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data["cache_hit"] = True
+                    return data
+        except Exception:
+            return None
+        return None
+
+    def _write_cache(self, filename: str, payload: dict[str, Any]) -> None:
+        if self.cache_dir is None:
+            return
+        try:
+            path = self.cache_dir / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            to_save = dict(payload)
+            to_save.pop("cache_hit", None)
+            path.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     async def get_market_snapshot(self, ticker: str, since_date: str | None = None) -> dict[str, Any]:
+        # Current price snapshot is always fetched live (never served from multi-day cache)
         return await asyncio.to_thread(_get_market_snapshot_sync, ticker, since_date)
 
     async def get_historical_year_end_prices(
@@ -270,12 +314,29 @@ class MarketDataClient:
         years: int = 12,
         fiscal_year_end_month: int = 12,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        sym = ticker.strip().upper()
+        cache_name = f"year_end_prices_{sym}_{years}y_m{fiscal_year_end_month}.json"
+        cached = self._read_cache(cache_name)
+        if cached is not None:
+            return cached
+        res = await asyncio.to_thread(
             _get_historical_year_end_prices_sync,
             ticker,
             years,
             fiscal_year_end_month,
         )
+        if res.get("year_end_prices"):
+            self._write_cache(cache_name, res)
+        return res
 
     async def get_peer_metrics(self, tickers: list[str]) -> dict[str, Any]:
-        return await asyncio.to_thread(_get_peer_metrics_sync, tickers)
+        norm = sorted({t.strip().upper() for t in tickers if t.strip()})
+        key = hashlib.sha256(",".join(norm).encode("utf-8")).hexdigest()[:12]
+        cache_name = f"peers_{key}.json"
+        cached = self._read_cache(cache_name)
+        if cached is not None:
+            return cached
+        res = await asyncio.to_thread(_get_peer_metrics_sync, tickers)
+        if res.get("peers"):
+            self._write_cache(cache_name, res)
+        return res

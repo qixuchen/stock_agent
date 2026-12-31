@@ -21,6 +21,26 @@ SEC_ARCHIVE_BASE = "https://www.sec.gov/Archives/edgar/data"
 SEC_EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
 
 
+def parse_sec_items(raw: Any) -> list[str]:
+    """Normalize SEC submissions `items` field (real API returns comma-separated str or list[str])."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(",") if part.strip()]
+    if isinstance(raw, (list, tuple)):
+        out: list[str] = []
+        for entry in raw:
+            if isinstance(entry, str):
+                out.extend(part.strip() for part in entry.split(",") if part.strip())
+            elif entry is not None:
+                s = str(entry).strip()
+                if s:
+                    out.append(s)
+        return out
+    s = str(raw).strip()
+    return [s] if s else []
+
+
 # Prioritized US-GAAP / DEI XBRL tag aliases for core valuation metrics
 METRIC_TAGS: dict[str, tuple[str, list[str], str]] = {
     # (taxonomy, candidate_tags, kind: "duration" | "instant" | "per_share" | "shares")
@@ -463,13 +483,85 @@ class CompanyInfo:
 class SECEdgarClient:
     """Async client for SEC EDGAR APIs with caching and rate-limiting."""
 
-    def __init__(self, user_agent: str, cache_dir: Path) -> None:
+    def __init__(
+        self,
+        user_agent: str,
+        cache_dir: Path,
+        *,
+        library_dir: Path | None = None,
+        ticker: str | None = None,
+        metadata_ttl_seconds: int = 21600,
+        force_refresh: bool = False,
+    ) -> None:
         self.user_agent = user_agent or "StockAgentResearch/0.1 contact@example.com"
         self.cache_dir = cache_dir / "edgar"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.library_dir = library_dir
+        self.default_ticker = re.sub(r"[^A-Za-z0-9._-]", "", ticker.strip().upper()) if ticker else ""
+        self._cik_to_ticker: dict[str, str] = {}
+        if self.library_dir is None:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            (self.library_dir / "_global").mkdir(parents=True, exist_ok=True)
+        self.metadata_ttl_seconds = max(60, int(metadata_ttl_seconds))
+        self.force_refresh = bool(force_refresh)
         self._lock = asyncio.Lock()
         self._last_request_ts = 0.0
         self._min_interval = 0.16  # <= ~6 req/sec (SEC limit is 10 req/sec)
+
+    def _resolve_ticker_for_cik(self, cik: str) -> str:
+        if cik in self._cik_to_ticker:
+            return self._cik_to_ticker[cik]
+        if self.library_dir is not None:
+            # Prefer existing company folders whose manifest matches this CIK
+            for d in self.library_dir.iterdir():
+                if not d.is_dir() or d.name.startswith("_") or d.name.startswith("."):
+                    continue
+                mp = d / "manifest.json"
+                if mp.exists():
+                    try:
+                        if json.loads(mp.read_text(encoding="utf-8")).get("cik") == cik:
+                            self._cik_to_ticker[cik] = d.name
+                            return d.name
+                    except Exception:
+                        pass
+            # Fallback to global company_tickers.json
+            for tf in (
+                self.library_dir / "_global" / "company_tickers.json",
+                self.cache_dir / "company_tickers.json",
+            ):
+                if tf.exists():
+                    try:
+                        for entry in json.loads(tf.read_text(encoding="utf-8")).values():
+                            if f"{int(entry['cik_str']):010d}" == cik:
+                                sym = re.sub(r"[^A-Za-z0-9._-]", "", str(entry.get("ticker", "")).upper())
+                                if sym:
+                                    self._cik_to_ticker[cik] = sym
+                                    return sym
+                    except Exception:
+                        pass
+        return self.default_ticker
+
+    def _resolve_cache_path(self, cache_key: str, ticker_hint: str | None = None) -> Path:
+        if self.library_dir is None:
+            return self.cache_dir / cache_key
+        if cache_key == "company_tickers.json":
+            return self.library_dir / "_global" / "company_tickers.json"
+        sym = re.sub(r"[^A-Za-z0-9._-]", "", ticker_hint.strip().upper()) if ticker_hint else ""
+        if not sym:
+            m = re.search(r"_(\d{10})(?:[._]|$)", cache_key)
+            if m:
+                sym = self._resolve_ticker_for_cik(m.group(1))
+        preferred = (self.library_dir / sym / "sec" / cache_key) if sym else (self.cache_dir / cache_key)
+        if preferred.exists():
+            return preferred
+        # Dual-class CIK fallback: if another ticker folder (e.g. GOOGL vs GOOG) already has this exact SEC file, reuse it!
+        if self.library_dir.exists():
+            for d in self.library_dir.iterdir():
+                if d.is_dir() and not d.name.startswith("_") and not d.name.startswith("."):
+                    alt = d / "sec" / cache_key
+                    if alt.exists():
+                        return alt
+        return preferred
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -477,16 +569,26 @@ class SECEdgarClient:
             "Accept-Encoding": "gzip, deflate",
         }
 
-    async def _get_bytes(self, url: str, cache_key: str, ttl_seconds: int | None = None) -> bytes:
-        cache_path = self.cache_dir / cache_key
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
+    async def _get_bytes(
+        self,
+        url: str,
+        cache_key: str,
+        ttl_seconds: int | None = None,
+        *,
+        force_refresh: bool = False,
+        ticker_hint: str | None = None,
+    ) -> bytes:
+        cache_path = self._resolve_cache_path(cache_key, ticker_hint=ticker_hint)
+        legacy_path = self.cache_dir / cache_key
+        read_path = cache_path if cache_path.exists() else (legacy_path if legacy_path.exists() else None)
 
-        if cache_path.exists():
+        bypass = self.force_refresh or force_refresh
+        if read_path is not None and not bypass:
             if ttl_seconds is None:
-                return cache_path.read_bytes()
-            age = time.time() - cache_path.stat().st_mtime
+                return read_path.read_bytes()
+            age = time.time() - read_path.stat().st_mtime
             if age < ttl_seconds:
-                return cache_path.read_bytes()
+                return read_path.read_bytes()
 
         async with self._lock:
             now = time.monotonic()
@@ -505,15 +607,23 @@ class SECEdgarClient:
                     resp.raise_for_status()
                     content = resp.content
             except httpx.HTTPError:
-                if cache_path.exists():
-                    return cache_path.read_bytes()
+                if read_path is not None:
+                    return read_path.read_bytes()
                 raise
 
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_bytes(content)
         return content
 
-    async def _get_json(self, url: str, cache_key: str, ttl_seconds: int | None = 86400) -> Any:
-        raw = await self._get_bytes(url, cache_key, ttl_seconds=ttl_seconds)
+    async def _get_json(
+        self,
+        url: str,
+        cache_key: str,
+        ttl_seconds: int | None = 86400,
+        *,
+        force_refresh: bool = False,
+    ) -> Any:
+        raw = await self._get_bytes(url, cache_key, ttl_seconds=ttl_seconds, force_refresh=force_refresh)
         return json.loads(raw.decode("utf-8"))
 
     async def lookup_company(self, ticker: str) -> CompanyInfo:
@@ -534,6 +644,10 @@ class SECEdgarClient:
 
         cik_int = int(matched["cik_str"])
         cik_padded = f"{cik_int:010d}"
+        resolved_sym = str(matched["ticker"]).upper()
+        # Preserve caller's ticker alias (e.g. GOOG) if it matches this CIK
+        caller_clean = re.sub(r"[^A-Za-z0-9._-]", "", ticker.strip().upper())
+        self._cik_to_ticker[cik_padded] = caller_clean or resolved_sym
         submissions = await self.get_submissions(cik_padded)
 
         return CompanyInfo(
@@ -547,18 +661,20 @@ class SECEdgarClient:
             exchanges=list(submissions.get("exchanges", []) or []),
         )
 
-    async def get_submissions(self, cik_padded: str) -> dict[str, Any]:
+    async def get_submissions(self, cik_padded: str, *, force_refresh: bool = False) -> dict[str, Any]:
         return await self._get_json(
             SEC_SUBMISSIONS_URL.format(cik=cik_padded),
             f"submissions_{cik_padded}.json",
-            ttl_seconds=21600,  # 6 hours
+            ttl_seconds=self.metadata_ttl_seconds,
+            force_refresh=force_refresh,
         )
 
-    async def get_company_facts_raw(self, cik_padded: str) -> dict[str, Any]:
+    async def get_company_facts_raw(self, cik_padded: str, *, force_refresh: bool = False) -> dict[str, Any]:
         return await self._get_json(
             SEC_FACTS_URL.format(cik=cik_padded),
             f"facts_{cik_padded}.json",
-            ttl_seconds=21600,
+            ttl_seconds=self.metadata_ttl_seconds,
+            force_refresh=force_refresh,
         )
 
     async def list_filings(
@@ -596,7 +712,7 @@ class SECEdgarClient:
                     "accession_number": acc,
                     "primary_document": doc,
                     "description": descriptions[idx] if idx < len(descriptions) else "",
-                    "items": items_list[idx] if idx < len(items_list) else [],
+                    "items": parse_sec_items(items_list[idx] if idx < len(items_list) else []),
                     "url": url,
                 }
             )
@@ -671,21 +787,27 @@ class SECEdgarClient:
 
         url = f"{SEC_ARCHIVE_BASE}/{info.cik_int}/{acc_no_dash}/{document}"
         safe_doc = re.sub(r"[^A-Za-z0-9._-]", "_", document)
-        text_cache_path = self.cache_dir / f"text_{info.cik}_{acc_no_dash}_{safe_doc}.txt"
+        text_key = f"text_{info.cik}_{acc_no_dash}_{safe_doc}.txt"
+        text_cache_path = self._resolve_cache_path(text_key, ticker_hint=info.ticker)
+        legacy_text_path = self.cache_dir / text_key
 
         if text_cache_path.exists():
             return text_cache_path.read_text(encoding="utf-8", errors="replace"), url
+        if legacy_text_path.exists():
+            return legacy_text_path.read_text(encoding="utf-8", errors="replace"), url
 
         raw_bytes = await self._get_bytes(
             url,
             f"raw_{info.cik}_{acc_no_dash}_{safe_doc}",
             ttl_seconds=None,
+            ticker_hint=info.ticker,
         )
         raw_str = raw_bytes.decode("utf-8", errors="replace")
         if document.lower().endswith((".htm", ".html")):
             parsed = _html_to_structured_text(raw_str)
         else:
             parsed = raw_str
+        text_cache_path.parent.mkdir(parents=True, exist_ok=True)
         text_cache_path.write_text(parsed, encoding="utf-8")
         return parsed, url
 
@@ -720,7 +842,7 @@ class SECEdgarClient:
             if len(matches) >= max_matches:
                 break
 
-        return {
+        res: dict[str, Any] = {
             "ticker": info.ticker,
             "accession_number": accession_number,
             "url": url,
@@ -729,6 +851,23 @@ class SECEdgarClient:
             "match_count": len(matches),
             "matches": matches,
         }
+
+        # Helpful automatic hints for 8-K cover pages so agents never miss EX-99.1 or non-matching Items
+        is_8k_cover = len(text) < 120_000 and bool(re.search(r"FORM\s+8-K", text, re.IGNORECASE))
+        doc_lower = (document or "").lower()
+        is_already_exhibit = ("99" in doc_lower) or ("exhibit" in doc_lower) or ("ex-" in doc_lower)
+        if is_8k_cover and not is_already_exhibit:
+            if re.search(r"Exhibit\s*99\.1|\b99\.1\b", text, re.IGNORECASE):
+                res["exhibit_hint"] = (
+                    "该 8-K 封面引用了 Exhibit 99.1 附件（可能含重编分部财报、长期战略/利润率目标、业绩公告或重大交易详情）；"
+                    "请调用 sec_list_filing_documents 查看附件清单并用 sec_search_filing(document=...) 核查 EX-99.1。"
+                )
+            if len(matches) == 0:
+                m_item = re.search(r"\bItem\s+\d+\.\d+", text, re.IGNORECASE)
+                start_idx = m_item.start() if m_item else 0
+                res["filing_summary_preview"] = text[start_idx : start_idx + 1200]
+
+        return res
 
     async def read_filing_excerpt(
         self,

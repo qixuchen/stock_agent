@@ -9,9 +9,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from stock_agent.config import Settings, load_settings
+from stock_agent.data.market import MarketDataClient
+from stock_agent.data.sec_edgar import SECEdgarClient
+from stock_agent.engine.company_library import CompanyLibrary
 from stock_agent.engine.llm_session import IsolatedStageSession
 from stock_agent.engine.run_store import RunStore
-from stock_agent.engine.stage1_audit import parse_stage1d_verdict
+from stock_agent.engine.stage1_audit import evaluate_stage1_hard_flags, parse_stage1d_verdict
 from stock_agent.engine.stages import STAGES, parse_artifact_status
 
 
@@ -25,6 +28,9 @@ class PipelineOrchestrator:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or load_settings()
         self.store = RunStore(self.settings.runs_dir)
+        self.library = CompanyLibrary(self.settings.library_dir, self.settings.cache_dir)
+        self.library.migrate_legacy_cache(self.settings.runs_dir)
+        self.library.backfill_from_runs(self.settings.runs_dir)
         self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._recent_events: dict[str, list[dict[str, Any]]] = {}
@@ -120,6 +126,8 @@ class PipelineOrchestrator:
                 company_overrides=str(s3_cfg.get("company_overrides", "")),
                 rework_feedback=rework_feedback,
                 rework_round=rework_round,
+                data_mode=str(state.get("data_mode", "local_raw")),
+                library=self.library,
                 on_event=_on_event,
             )
             exec_result = await session.run()
@@ -196,6 +204,12 @@ class PipelineOrchestrator:
                 init_state["stage1_rework_rounds"] = 0
                 self.store.save_state(run_id, init_state)
 
+                # Mode A (fast_reuse): verify 4-way completeness gate before reusing Stage 1 snapshot
+                if init_state.get("data_mode") == "fast_reuse":
+                    reused = await self._try_mode_a_fast_reuse(run_id, init_state, end_status)
+                    if reused:
+                        return
+
             for sid in stage_ids:
                 state = await self.run_stage_sync(run_id, sid)
                 if state["stages"][sid]["status"] == "blocked":
@@ -216,80 +230,128 @@ class PipelineOrchestrator:
                     )
                     return
 
-                # Stage 1D QA Audit: trigger at most 1 automatic targeted rework round if VERDICT: REWORK
+                # Stage 1D QA Audit: Conditional Smart Cap (up to 2 rework rounds):
+                # - Round 1: allowed whenever 1D returns VERDICT: REWORK with targets
+                # - Round 2: unlocked ONLY if objective Python hard flags still remain unresolved
                 if sid == "1d" and allow_stage1_rework:
-                    cur_state = self.store.get_state(run_id)
-                    rework_rounds = int(cur_state.get("stage1_rework_rounds", 0))
-                    audit_path = self.store.run_dir(run_id) / "01d_audit.md"
-                    if audit_path.exists() and rework_rounds < 1:
+                    while True:
+                        cur_state = self.store.get_state(run_id)
+                        rework_rounds = int(cur_state.get("stage1_rework_rounds", 0))
+                        if rework_rounds >= 2:
+                            break
+                        audit_path = self.store.run_dir(run_id) / "01d_audit.md"
+                        if not audit_path.exists():
+                            break
                         audit_text = audit_path.read_text(encoding="utf-8", errors="replace")
                         verdict = parse_stage1d_verdict(audit_text)
-                        if verdict.verdict == "REWORK" and verdict.targets:
-                            # Archive Round 1 audit report before rework overwrites 01d_audit.md
-                            logs_dir = self.store.run_dir(run_id) / "logs"
-                            logs_dir.mkdir(parents=True, exist_ok=True)
-                            (logs_dir / "01d_audit_round1.md").write_text(audit_text, encoding="utf-8")
+                        if verdict.verdict != "REWORK" or not verdict.targets:
+                            break
 
-                            next_round = rework_rounds + 1
-                            cur_state["stage1_rework_rounds"] = next_round
-                            self.store.save_state(run_id, cur_state)
-
-                            rework_seq: list[str] = []
-                            if "1a" in verdict.targets:
-                                rework_seq.append("1a")
-                            if "1b" in verdict.targets:
-                                rework_seq.append("1b")
-                            # Always re-merge via 1c and run final 1d pass (rework_round=1 -> forced PASS)
-                            rework_seq.append("1c")
-                            rework_seq.append("1d")
-
-                            await self._broadcast(
-                                run_id,
-                                {
-                                    "type": "stage1_rework_triggered",
-                                    "stage": "1d",
-                                    "round": next_round,
-                                    "targets": verdict.targets,
-                                    "rework_sequence": rework_seq,
-                                    "timestamp": _now_iso(),
-                                },
+                        # Conditional gate for Round 2: require remaining objective hard flags
+                        if rework_rounds == 1:
+                            remaining_hard = evaluate_stage1_hard_flags(
+                                self.store.run_dir(run_id),
+                                cur_state["ticker"],
+                                self.settings.cache_dir,
+                                library_dir=self.library.library_dir,
                             )
-
-                            for rsid in rework_seq:
-                                fb = verdict.instructions_by_stage.get(rsid, "")
-                                if not fb and rsid == "1c":
-                                    fb = (
-                                        "上游阶段已完成 1D 质检返工补充，请基于更新后的 01a_core.md 与 "
-                                        "01b_history.md 重新核验并完整合并生成 01_data.md。"
-                                    )
-                                elif not fb and rsid in verdict.targets:
-                                    fb = audit_text
-
-                                r_state = await self.run_stage_sync(
+                            if not remaining_hard:
+                                await self._broadcast(
                                     run_id,
-                                    rsid,
-                                    rework_feedback=fb if rsid != "1d" else "",
-                                    rework_round=next_round,
+                                    {
+                                        "type": "stage1_rework_skipped",
+                                        "stage": "1d",
+                                        "round": 2,
+                                        "reason": "第 1 轮返工后 Python 确定性硬检查已全部通过，按条件式规则不再触发第 2 轮返工。",
+                                        "timestamp": _now_iso(),
+                                    },
                                 )
-                                if r_state["stages"][rsid]["status"] == "blocked":
-                                    r_state["pipeline_status"] = "blocked"
-                                    r_state["error_message"] = (
-                                        f"阶段 {STAGES[rsid].label}（返工补充）返回 BLOCKED："
-                                        f"{r_state['stages'][rsid].get('artifact_reason') or '请查看产物并先解决阻塞项。'}"
-                                    )
-                                    self.store.save_state(run_id, r_state)
-                                    await self._broadcast(
-                                        run_id,
-                                        {
-                                            "type": "pipeline_paused",
-                                            "status": "blocked",
-                                            "reason": r_state["error_message"],
-                                            "timestamp": _now_iso(),
-                                        },
-                                    )
-                                    return
+                                break
+
+                        # Archive this round's audit report before rework overwrites 01d_audit.md
+                        next_round = rework_rounds + 1
+                        logs_dir = self.store.run_dir(run_id) / "logs"
+                        logs_dir.mkdir(parents=True, exist_ok=True)
+                        (logs_dir / f"01d_audit_round{next_round}.md").write_text(audit_text, encoding="utf-8")
+
+                        cur_state["stage1_rework_rounds"] = next_round
+                        self.store.save_state(run_id, cur_state)
+
+                        rework_seq: list[str] = []
+                        if "1a" in verdict.targets:
+                            rework_seq.append("1a")
+                        if "1b" in verdict.targets:
+                            rework_seq.append("1b")
+                        # Always re-merge via 1c and run 1d follow-up audit
+                        rework_seq.append("1c")
+                        rework_seq.append("1d")
+
+                        await self._broadcast(
+                            run_id,
+                            {
+                                "type": "stage1_rework_triggered",
+                                "stage": "1d",
+                                "round": next_round,
+                                "targets": verdict.targets,
+                                "rework_sequence": rework_seq,
+                                "timestamp": _now_iso(),
+                            },
+                        )
+
+                        for rsid in rework_seq:
+                            fb = verdict.instructions_by_stage.get(rsid, "")
+                            if not fb and rsid == "1c":
+                                fb = (
+                                    "上游阶段已完成 1D 质检返工补充，请基于更新后的 01a_core.md 与 "
+                                    "01b_history.md 重新核验并完整合并生成 01_data.md。"
+                                )
+                            elif not fb and rsid in verdict.targets:
+                                fb = audit_text
+
+                            r_state = await self.run_stage_sync(
+                                run_id,
+                                rsid,
+                                rework_feedback=fb if rsid != "1d" else "",
+                                rework_round=next_round,
+                            )
+                            if r_state["stages"][rsid]["status"] == "blocked":
+                                r_state["pipeline_status"] = "blocked"
+                                r_state["error_message"] = (
+                                    f"阶段 {STAGES[rsid].label}（第 {next_round} 轮返工）返回 BLOCKED："
+                                    f"{r_state['stages'][rsid].get('artifact_reason') or '请查看产物并先解决阻塞项。'}"
+                                )
+                                self.store.save_state(run_id, r_state)
+                                await self._broadcast(
+                                    run_id,
+                                    {
+                                        "type": "pipeline_paused",
+                                        "status": "blocked",
+                                        "reason": r_state["error_message"],
+                                        "timestamp": _now_iso(),
+                                    },
+                                )
+                                return
 
             state = self.store.get_state(run_id)
+            # Auto-archive verified Stage 1 artifacts into local CompanyLibrary on Phase 1 completion
+            if "1d" in stage_ids and state["stages"].get("1d", {}).get("status") == "done":
+                saved = self.library.save_stage1_snapshot(
+                    self.store.run_dir(run_id),
+                    state["ticker"],
+                    company=state["company"],
+                    source_run_id=run_id,
+                )
+                if saved.get("saved"):
+                    await self._broadcast(
+                        run_id,
+                        {
+                            "type": "library_saved",
+                            "ticker": state["ticker"],
+                            "latest_period_end": saved.get("latest_period_end", ""),
+                            "files": saved.get("files", []),
+                            "timestamp": _now_iso(),
+                        },
+                    )
             state["pipeline_status"] = end_status
             state["current_stage"] = None
             self.store.save_state(run_id, state)
@@ -315,10 +377,134 @@ class PipelineOrchestrator:
             # Already recorded in state by run_stage_sync
             pass
 
-    def start_background(self, run_id: str, action: str, stage_id: str | None = None) -> dict[str, Any]:
+    async def _try_mode_a_fast_reuse(
+        self,
+        run_id: str,
+        state: dict[str, Any],
+        end_status: str,
+    ) -> bool:
+        """Attempt Mode A (fast reuse of verified Stage 1 snapshot + live 01_market.md refresh)."""
+        self.reload_settings()
+        ticker = state["ticker"]
+        company = state["company"]
+        rdir = self.store.run_dir(run_id)
+
+        state["pipeline_status"] = "running"
+        state["current_stage"] = "1a"
+        state["error_message"] = ""
+        self.store.save_state(run_id, state)
+
+        sec_client = SECEdgarClient(
+            self.settings.sec_user_agent,
+            self.settings.cache_dir,
+            library_dir=self.library.library_dir,
+            ticker=ticker,
+        )
+        comp = await self.library.assess_completeness(
+            ticker,
+            ttl_days=self.settings.data_ttl_days,
+            check_online=True,
+            sec_client=sec_client,
+        )
+        await self._broadcast(
+            run_id,
+            {
+                "type": "library_check",
+                "ticker": ticker,
+                "status": comp["status"],
+                "can_mode_a": comp["can_mode_a"],
+                "latest_period_end": comp.get("latest_period_end", ""),
+                "missing_items": comp.get("missing_items", []),
+                "timestamp": _now_iso(),
+            },
+        )
+
+        if not comp["can_mode_a"]:
+            # Never reuse incomplete or stale data — automatically fall back to Mode B (local_raw)
+            state["data_mode"] = "local_raw"
+            self.store.save_state(run_id, state)
+            await self._broadcast(
+                run_id,
+                {
+                    "type": "library_fallback",
+                    "ticker": ticker,
+                    "reason": "；".join(comp.get("missing_items") or ["本地资料不满足完整度校验"]),
+                    "fallback_mode": "local_raw",
+                    "timestamp": _now_iso(),
+                },
+            )
+            return False
+
+        restored = self.library.restore_stage1_files(ticker, rdir)
+        mkt_client = MarketDataClient()
+        mkt_res = await self.library.refresh_live_market_artifact(ticker, company, rdir, mkt_client)
+
+        now = _now_iso()
+        state = self.store.get_state(run_id)
+        for sid, primary_file in (("1a", "01a_core.md"), ("1b", "01b_history.md"), ("1c", "01_data.md"), ("1d", "01d_audit.md")):
+            st = state["stages"][sid]
+            fpath = rdir / primary_file
+            if fpath.exists():
+                art_st, art_rsn = parse_artifact_status(fpath.read_text(encoding="utf-8", errors="replace"))
+            else:
+                art_st, art_rsn = "OK", "本地资料库复用"
+            if sid == "1b" and mkt_res.get("status") == "PARTIAL" and art_st == "OK":
+                art_st = "PARTIAL"
+                art_rsn = "01_market.md 检测到新除息分红，支付日待核查"
+            st["status"] = "done"
+            st["artifact_status"] = art_st
+            st["artifact_reason"] = art_rsn
+            st["model"] = "local-library-reuse"
+            st["tokens"] = 0
+            st["turns"] = 0
+            st["started_at"] = now
+            st["finished_at"] = now
+            st["error"] = ""
+            st["warnings"] = []
+
+        state["pipeline_status"] = end_status
+        state["current_stage"] = None
+        self.store.save_state(run_id, state)
+
+        await self._broadcast(
+            run_id,
+            {
+                "type": "stage_complete",
+                "stage": "1d",
+                "written_files": restored + ["01_market.md"],
+                "tokens": 0,
+                "reused_library": True,
+                "live_price": mkt_res.get("price"),
+                "trade_date": mkt_res.get("trade_date"),
+                "timestamp": _now_iso(),
+            },
+        )
+        await self._broadcast(
+            run_id,
+            {
+                "type": "pipeline_paused",
+                "status": end_status,
+                "reason": f"模式 A 极速复用完成：已复原本地核验资料并刷新实时股价（{mkt_res.get('trade_date')}）。",
+                "timestamp": _now_iso(),
+            },
+        )
+        return True
+
+    def start_background(
+        self,
+        run_id: str,
+        action: str,
+        stage_id: str | None = None,
+        data_mode: str | None = None,
+    ) -> dict[str, Any]:
         """Launch a stage or checkpoint-bounded phase in the background."""
         if self.is_running(run_id):
             raise RuntimeError("当前分析任务正在运行中，请等待完成或先取消。")
+
+        if data_mode in ("fast_reuse", "local_raw", "force_online"):
+            st = self.store.get_state(run_id)
+            st["data_mode"] = data_mode
+            self.store.save_state(run_id, st)
 
         allow_rework = False
         if action == "phase_1":

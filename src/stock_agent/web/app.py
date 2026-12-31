@@ -29,6 +29,7 @@ class CreateRunRequest(BaseModel):
     target_return_pct: float = Field(default=10.0, gt=0, le=100)
     margin_of_safety_pct: float = Field(default=30.0, ge=0, lt=100)
     company_overrides: str = ""
+    data_mode: str = Field(default="local_raw", description="fast_reuse | local_raw | force_online")
 
 
 class SaveArtifactRequest(BaseModel):
@@ -44,6 +45,7 @@ class Stage3ConfigRequest(BaseModel):
 class StartActionRequest(BaseModel):
     action: str = Field(..., description="phase_1 | phase_2 | phase_3 | single")
     stage_id: str | None = None
+    data_mode: str | None = None
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -60,6 +62,7 @@ class UpdateSettingsRequest(BaseModel):
     sec_user_agent: str | None = None
     tavily_api_key: str | None = None
     fred_api_key: str | None = None
+    data_ttl_days: int | None = None
 
 
 def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
@@ -133,6 +136,7 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
             target_return_pct=payload.target_return_pct,
             margin_of_safety_pct=payload.margin_of_safety_pct,
             company_overrides=payload.company_overrides,
+            data_mode=payload.data_mode,
         )
         return {
             "run": state,
@@ -195,6 +199,7 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
             orch.store.run_dir(run_id),
             filename,
             cache_dir=orch.settings.cache_dir,
+            library_dir=orch.library.library_dir,
         )
         return {"filename": filename, "content": content, "provenance": provenance}
 
@@ -236,12 +241,67 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
     async def start_run(run_id: str, payload: StartActionRequest) -> dict[str, Any]:
         try:
             orch.store.get_state(run_id)
-            res = orch.start_background(run_id, action=payload.action, stage_id=payload.stage_id)
+            res = orch.start_background(
+                run_id,
+                action=payload.action,
+                stage_id=payload.stage_id,
+                data_mode=payload.data_mode,
+            )
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         return res
+
+    @app.get("/api/library")
+    async def list_library() -> dict[str, Any]:
+        settings = orch.reload_settings()
+        items = await orch.library.list_companies(
+            ttl_days=settings.data_ttl_days,
+            runs_dir=settings.runs_dir,
+        )
+        return {"ttl_days": settings.data_ttl_days, "companies": items}
+
+    @app.get("/api/library/{ticker}")
+    async def get_library_company(ticker: str, check_online: bool = False) -> dict[str, Any]:
+        settings = orch.reload_settings()
+        orch.library.backfill_from_runs(settings.runs_dir)
+        sec = (
+            SECEdgarClient(
+                settings.sec_user_agent,
+                settings.cache_dir,
+                library_dir=orch.library.library_dir,
+                ticker=ticker,
+            )
+            if check_online
+            else None
+        )
+        return await orch.library.assess_completeness(
+            ticker,
+            ttl_days=settings.data_ttl_days,
+            check_online=check_online,
+            sec_client=sec,
+        )
+
+    @app.post("/api/library/{ticker}/check")
+    async def check_library_company_online(ticker: str) -> dict[str, Any]:
+        settings = orch.reload_settings()
+        sec = SECEdgarClient(
+            settings.sec_user_agent,
+            settings.cache_dir,
+            library_dir=orch.library.library_dir,
+            ticker=ticker,
+        )
+        return await orch.library.assess_completeness(
+            ticker,
+            ttl_days=settings.data_ttl_days,
+            check_online=True,
+            sec_client=sec,
+        )
+
+    @app.delete("/api/library/{ticker}")
+    async def delete_library_company(ticker: str) -> dict[str, Any]:
+        return orch.library.delete_company(ticker)
 
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel_run(run_id: str) -> dict[str, Any]:
@@ -281,8 +341,17 @@ def create_app(orchestrator: PipelineOrchestrator | None = None) -> FastAPI:
     async def probe_public_data(ticker: str) -> dict[str, Any]:
         """Quick connectivity check against SEC EDGAR & FRED for a US ticker."""
         settings = orch.reload_settings()
-        sec = SECEdgarClient(settings.sec_user_agent, settings.cache_dir)
-        fred = FREDClient(settings.cache_dir, api_key=settings.fred_api_key)
+        sec = SECEdgarClient(
+            settings.sec_user_agent,
+            settings.cache_dir,
+            library_dir=orch.library.library_dir,
+            ticker=ticker,
+        )
+        fred = FREDClient(
+            settings.cache_dir,
+            api_key=settings.fred_api_key,
+            library_dir=orch.library.library_dir,
+        )
         company = await sec.lookup_company(ticker)
         yields = await fred.get_discount_rate_benchmarks()
         return {

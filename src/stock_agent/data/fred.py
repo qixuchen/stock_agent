@@ -26,32 +26,49 @@ DEFAULT_SERIES = {
 
 
 class FREDClient:
-    """Fetches public FRED interest rate series via direct CSV endpoint with short-TTL cache."""
+    """Fetches public FRED interest rate series via direct CSV endpoint with configurable TTL cache."""
 
-    def __init__(self, cache_dir: Path, api_key: str = "") -> None:
-        self.cache_dir = cache_dir / "fred"
+    def __init__(
+        self,
+        cache_dir: Path,
+        api_key: str = "",
+        *,
+        library_dir: Path | None = None,
+        default_ttl_seconds: int = 86400 * 7,
+        force_refresh: bool = False,
+    ) -> None:
+        self.cache_dir = (library_dir / "_global" / "fred") if library_dir is not None else (cache_dir / "fred")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.api_key = api_key
+        self.default_ttl_seconds = max(60, int(default_ttl_seconds))
+        self.force_refresh = bool(force_refresh)
 
     async def get_series_latest(
         self,
         series_id: str,
         tail: int = 5,
-        ttl_seconds: int = 3600,
+        ttl_seconds: int | None = None,
     ) -> dict[str, Any]:
         sid = series_id.strip().upper()
         cache_path = self.cache_dir / f"{sid}.csv"
+        eff_ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
 
         csv_text = ""
-        if cache_path.exists() and (time.time() - cache_path.stat().st_mtime) < ttl_seconds:
+        if not self.force_refresh and cache_path.exists() and (time.time() - cache_path.stat().st_mtime) < eff_ttl:
             csv_text = cache_path.read_text(encoding="utf-8")
         else:
             url = FRED_CSV_URL.format(series_id=sid)
-            async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=True) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                csv_text = resp.text
-            cache_path.write_text(csv_text, encoding="utf-8")
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), follow_redirects=True) as client:
+                    resp = await client.get(url)
+                    resp.raise_for_status()
+                    csv_text = resp.text
+                cache_path.write_text(csv_text, encoding="utf-8")
+            except httpx.HTTPError:
+                if cache_path.exists():
+                    csv_text = cache_path.read_text(encoding="utf-8")
+                else:
+                    raise
 
         reader = csv.reader(io.StringIO(csv_text))
         rows = list(reader)
@@ -77,12 +94,13 @@ class FREDClient:
             "source_url": FRED_SERIES_PAGE.format(series_id=sid),
         }
 
-    async def get_implied_erp(self, ttl_seconds: int = 86400 * 3) -> dict[str, Any]:
+    async def get_implied_erp(self, ttl_seconds: int | None = None) -> dict[str, Any]:
         """Fetch Prof. Aswath Damodaran's monthly US Implied Equity Risk Premium (NYU Stern)."""
         cache_path = self.cache_dir / "damodaran_erp.html"
+        eff_ttl = self.default_ttl_seconds if ttl_seconds is None else ttl_seconds
         html = ""
         source_url = DAMODARAN_HOME_URL
-        if cache_path.exists() and (time.time() - cache_path.stat().st_mtime) < ttl_seconds:
+        if not self.force_refresh and cache_path.exists() and (time.time() - cache_path.stat().st_mtime) < eff_ttl:
             html = cache_path.read_text(encoding="utf-8", errors="replace")
         else:
             try:
@@ -96,12 +114,15 @@ class FREDClient:
                     html = resp.text
                 cache_path.write_text(html, encoding="utf-8")
             except Exception as exc:
-                return {
-                    "available": False,
-                    "source": "NYU Stern (Damodaran)",
-                    "source_url": source_url,
-                    "error": str(exc),
-                }
+                if cache_path.exists():
+                    html = cache_path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    return {
+                        "available": False,
+                        "source": "NYU Stern (Damodaran)",
+                        "source_url": source_url,
+                        "error": str(exc),
+                    }
 
         return parse_damodaran_erp_html(html, source_url=source_url)
 

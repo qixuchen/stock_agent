@@ -204,11 +204,11 @@ async def test_stage3_anti_overwrite_and_scratch_tool(tmp_path: Path) -> None:
 async def test_compact_xbrl_zero_truncation_on_cached_filings() -> None:
     """Verify compact XBRL output on real cached MCD/GOOG/APP facts fits with zero truncation."""
     s = load_settings()
-    cache_edgar = s.cache_dir / "edgar"
-    if not (cache_edgar / "facts_0000063908.json").exists():
+    mcd_facts = s.library_dir / "MCD" / "sec" / "facts_0000063908.json"
+    if not mcd_facts.exists() and not (s.cache_dir / "edgar" / "facts_0000063908.json").exists():
         pytest.skip("Local cached SEC facts not present")
 
-    sec = SECEdgarClient(s.sec_user_agent, s.cache_dir)
+    sec = SECEdgarClient(s.sec_user_agent, s.cache_dir, library_dir=s.library_dir)
     for ticker, expected_metrics in [
         ("MCD", ["ending_shares", "dividends_paid", "dividends_per_share", "share_repurchases"]),
         ("GOOG", ["ending_shares", "share_repurchases"]),

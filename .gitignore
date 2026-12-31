@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .env
 .cache/
+library/
 runs/
 *.egg-info/
 dist/

@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     )
     tavily_api_key: str = Field(default="", alias="TAVILY_API_KEY")
     fred_api_key: str = Field(default="", alias="FRED_API_KEY")
+    data_ttl_days: int = Field(default=7, alias="DATA_TTL_DAYS")
 
     host: str = Field(default="127.0.0.1", alias="HOST")
     port: int = Field(default=8000, alias="PORT")
@@ -70,6 +71,13 @@ class Settings(BaseSettings):
     @property
     def cache_dir(self) -> Path:
         path = PROJECT_ROOT / ".cache"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def library_dir(self) -> Path:
+        base = self.runs_dir.parent if self.runs_dir != PROJECT_ROOT / "runs" else PROJECT_ROOT
+        path = base / "library"
         path.mkdir(parents=True, exist_ok=True)
         return path
 
@@ -96,7 +104,14 @@ class Settings(BaseSettings):
             try:
                 data = json.loads(self.runtime_settings_file.read_text(encoding="utf-8"))
                 for key, value in data.items():
-                    if hasattr(self, key) and isinstance(value, str):
+                    if not hasattr(self, key):
+                        continue
+                    if key == "data_ttl_days":
+                        try:
+                            setattr(self, key, max(1, min(90, int(value))))
+                        except (TypeError, ValueError):
+                            pass
+                    elif isinstance(value, str):
                         setattr(self, key, value)
             except Exception:
                 pass
@@ -117,6 +132,7 @@ class Settings(BaseSettings):
             "sec_user_agent",
             "tavily_api_key",
             "fred_api_key",
+            "data_ttl_days",
         }
         existing: dict[str, Any] = {}
         if self.runtime_settings_file.exists():
@@ -127,6 +143,14 @@ class Settings(BaseSettings):
 
         for key, value in updates.items():
             if key in allowed and value is not None:
+                if key == "data_ttl_days":
+                    try:
+                        days = max(1, min(90, int(value)))
+                        existing[key] = days
+                        setattr(self, key, days)
+                    except (TypeError, ValueError):
+                        pass
+                    continue
                 val_str = str(value).strip()
                 # Preserve existing secret if UI submits masked placeholder
                 if key.endswith("_key") and val_str.startswith("***"):
@@ -164,6 +188,7 @@ class Settings(BaseSettings):
             "tavily_api_key_configured": bool(self.tavily_api_key),
             "tavily_api_key_masked": _mask(self.tavily_api_key),
             "fred_api_key_configured": bool(self.fred_api_key),
+            "data_ttl_days": int(self.data_ttl_days),
         }
 
 

@@ -281,9 +281,45 @@ def _days_between(start: str | None, end: str | None) -> int | None:
         return None
 
 
-def _lookup_cached_cik_int(ticker: str, cache_dir: Path) -> tuple[str, int] | None:
-    tickers_file = cache_dir / "edgar" / "company_tickers.json"
-    if not tickers_file.exists():
+def _resolve_sec_cache_file(
+    filename: str,
+    *,
+    ticker: str = "",
+    library_dir: Path | None = None,
+    cache_dir: Path | None = None,
+) -> Path | None:
+    cands: list[Path] = []
+    if library_dir is not None:
+        if filename == "company_tickers.json":
+            cands.append(library_dir / "_global" / filename)
+        elif ticker:
+            sym = re.sub(r"[^A-Za-z0-9._-]", "", ticker.strip().upper())
+            if sym:
+                cands.append(library_dir / sym / "sec" / filename)
+            # Also scan library/*/sec/ in case of dual-class alias (e.g. GOOG vs GOOGL)
+            if library_dir.exists():
+                for d in library_dir.iterdir():
+                    if d.is_dir() and not d.name.startswith("_") and not d.name.startswith("."):
+                        p = d / "sec" / filename
+                        if p not in cands:
+                            cands.append(p)
+    if cache_dir is not None:
+        cands.append(cache_dir / "edgar" / filename)
+    return next((p for p in cands if p.exists()), None)
+
+
+def _lookup_cached_cik_int(
+    ticker: str,
+    cache_dir: Path,
+    library_dir: Path | None = None,
+) -> tuple[str, int] | None:
+    tickers_file = _resolve_sec_cache_file(
+        "company_tickers.json",
+        ticker=ticker,
+        library_dir=library_dir,
+        cache_dir=cache_dir,
+    )
+    if tickers_file is None:
         return None
     try:
         data = json.loads(tickers_file.read_text(encoding="utf-8"))
@@ -298,10 +334,21 @@ def _lookup_cached_cik_int(ticker: str, cache_dir: Path) -> tuple[str, int] | No
     return None
 
 
-def _build_accession_doc_map(cik_padded: str, cache_dir: Path) -> dict[str, str]:
+def _build_accession_doc_map(
+    cik_padded: str,
+    cache_dir: Path,
+    *,
+    ticker: str = "",
+    library_dir: Path | None = None,
+) -> dict[str, str]:
     """Map SEC accession number -> primary document filename from local submissions cache."""
-    sub_file = cache_dir / "edgar" / f"submissions_{cik_padded}.json"
-    if not sub_file.exists():
+    sub_file = _resolve_sec_cache_file(
+        f"submissions_{cik_padded}.json",
+        ticker=ticker,
+        library_dir=library_dir,
+        cache_dir=cache_dir,
+    )
+    if sub_file is None:
         return {}
     try:
         subs = json.loads(sub_file.read_text(encoding="utf-8"))
@@ -313,14 +360,25 @@ def _build_accession_doc_map(cik_padded: str, cache_dir: Path) -> dict[str, str]
         return {}
 
 
-def build_xbrl_cell_provenance(ticker: str, cache_dir: Path, years: int = 12) -> dict[str, dict[str, Any]]:
-    """Build cell-level SEC XBRL provenance keyed by '<metric>|<YYYY>' purely from local cache."""
-    resolved = _lookup_cached_cik_int(ticker, cache_dir)
+def build_xbrl_cell_provenance(
+    ticker: str,
+    cache_dir: Path,
+    years: int = 12,
+    *,
+    library_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build cell-level SEC XBRL provenance keyed by '<metric>|<YYYY>' purely from local library/cache."""
+    resolved = _lookup_cached_cik_int(ticker, cache_dir, library_dir=library_dir)
     if not resolved:
         return {}
     cik_padded, cik_int = resolved
-    facts_file = cache_dir / "edgar" / f"facts_{cik_padded}.json"
-    if not facts_file.exists():
+    facts_file = _resolve_sec_cache_file(
+        f"facts_{cik_padded}.json",
+        ticker=ticker,
+        library_dir=library_dir,
+        cache_dir=cache_dir,
+    )
+    if facts_file is None:
         return {}
 
     cache_key = (cik_padded, facts_file.stat().st_mtime)
@@ -332,7 +390,7 @@ def build_xbrl_cell_provenance(ticker: str, cache_dir: Path, years: int = 12) ->
     except Exception:
         return {}
 
-    doc_map = _build_accession_doc_map(cik_padded, cache_dir)
+    doc_map = _build_accession_doc_map(cik_padded, cache_dir, ticker=ticker, library_dir=library_dir)
 
     def _sec_url(accn: str) -> str:
         if not accn:
@@ -1318,6 +1376,7 @@ def build_artifact_provenance(
     run_dir: Path,
     filename: str,
     cache_dir: Path | None = None,
+    library_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Return V2 unified provenance payload (global auto entries + XBRL/yearly/sensitivity/assumptions cell maps)."""
     clean = Path(filename).name
@@ -1338,8 +1397,12 @@ def build_artifact_provenance(
             ticker = ""
 
     # 1. XBRL cell-level provenance for historical & report artifacts (zero network)
-    if ticker and cache_dir and clean in ("01a_core.md", "01b_history.md", "01_data.md", "04_report.md"):
-        xbrl_cells = build_xbrl_cell_provenance(ticker, cache_dir)
+    if ticker and (cache_dir or library_dir) and clean in ("01a_core.md", "01b_history.md", "01_data.md", "04_report.md"):
+        xbrl_cells = build_xbrl_cell_provenance(
+            ticker,
+            cache_dir or (library_dir.parent / ".cache" if library_dir else Path(".cache")),
+            library_dir=library_dir,
+        )
 
     # 2. Stage 2 assumptions provenance for 02_assumptions.md, 03_valuation.md, and 04_report.md
     if clean in ("02_assumptions.md", "03_valuation.md", "04_report.md"):
