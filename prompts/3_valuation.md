@@ -11,7 +11,13 @@
 
 # 规则
 - 必须编写并实际运行代码，调用 `write_and_run_model` 保存为完整可复现的 `03_model.py` 并运行。禁止心算或估填。
-  - **强制要求（系统自动校验）**：路线 A **必须**在 `03_model.py` 中导入并**实际调用**内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`，通过 `res = run_route_a(cfg)` 生成全部结果及 `03_facts.json`（只 import 不调用、或手写替代 DCF/股东回报函数将被系统直接拦截拒绝！）。`run_route_a(cfg)` 已自动按标准结构写出 `03_facts.json`，**严禁**在 `03_model.py` 中手动 `json.dump(res, ...)` 覆盖 `03_facts.json`。若 `02_assumptions.md` 明确拆出了前/后 5 年非再投资增长率（提价/加盟驱动）或现金/短投收益率，请分别传入 `ScenarioParamsA` 的 `exog_growth1` / `exog_growth2` 与 `cash_interest_rate` 参数。
+  - **强制要求（系统自动校验）**：路线 A **必须**在 `03_model.py` 中导入并**实际调用**内置标准校验库 `from stock_agent.engine.valuation_core import RouteAConfig, ScenarioParamsA, BridgeItems, PaidDividend, run_route_a, format_route_a_markdown`，通过 `res = run_route_a(cfg)` 生成全部结果及 `03_facts.json`（只 import 不调用、或手写替代 DCF/股东回报函数将被系统直接拦截拒绝！）。`run_route_a(cfg)` 已自动按标准结构写出 `03_facts.json`，**严禁**在 `03_model.py` 中手动 `json.dump(res, ...)` 覆盖 `03_facts.json`。
+  - **防漏传参数硬要求（`write_and_run_model` 将自动核对上游文件并在漏传时告警）**：
+    1. **相对估值倍数全量传入**：凡 `01_data.md` 第 7 节有有效数值（且样本 ≥3）的倍数，**必须全部传入** `relative_multiples`（`历史PE中位数`、`同业远期PE中位数`、`历史P/FCF中位数`、`同业P/FCF中位数`）与 `ev_relative_multiples`（`同业EV/EBIT中位数`、`同业EV/收入中位数`），不得将 `ev_relative_multiples` 留空 `{}`！其中 `同业远期PE中位数` 的每股基数可传 `None`（引擎会自动使用基准第 1 年预期 EPS，避免错乘历史 TTM EPS 或误标 `N/A`）；引擎同时会自动生成 **PEG 1.0x / PEGY 1.0x** 基准行，须完整保留至 `03_valuation.md §5.3`。
+    2. **`pretax0` 显式传入**：若 `01_data.md` 披露了 TTM 税前利润，必须按同口径正常化后显式传入 `pretax0`（不得偷懒传 `None`）。
+    3. **`paid_dividends`、`aaa_bond_yield`、`exog_growth1/2`、`cash_interest_rate`**：凡 `01_market.md` 披露资产负债表日后已付分红、`01_data.md` 披露 AAA 公司债收益率、`02_assumptions.md` 拆出非再投资增长率或现金收益率，**必须全部显式传入**。
+    4. **`existing_debt_rate` 加权口径**：若 `total_debt` 同时包含债券与融资租赁且融资租赁占比 >20%，`existing_debt_rate` 必须按二者账面余额加权平均（不得只传纯债券利率）。
+    5. 若 `write_and_run_model` 返回 `input_audit_warnings`，必须先修正 `03_model.py` 并重新运行至消除告警，再写入 `03_valuation.md`。
   - 路线 B/C/D 优先复用 `valuation_core` 中的 `run_route_b_fcfe` / `run_route_c_affo` / `run_route_d_growth` / `linear_midyear_prices` / `solve_irr`。
   - **严禁覆盖销毁 `03_model.py`**：临时排查或单点复核请调用 `run_python_scratch`，不得用简短的校验片段覆盖已经跑通的完整 `03_model.py`。
   没有代码执行工具时，立即停止并只说明这一点。
@@ -110,8 +116,8 @@ A 营业利润；B 权益；C AFFO；D 营收。
 - 股权债券法：当前、第 5 年、第 10 年每股税前利润 ÷ 当前股价，
   与长期优质公司债收益率比较。当前值用正常化税前利润。
   C 用 AFFO 并注明口径；当前亏损时，当前值标“无意义”
-- 相对估值：正常化每股指标 × 历史中位数及同业中位数倍数。
-  EV 类倍数须先完成股权桥接；缺失或 `01_data.md` 标注样本不足（<3 家）的同业倍数必须标 `N/A`，禁止用 1–2 家异常样本计算相对估值。
+- 相对估值：将 `01_data.md §7` 全部有效历史与同业中位数倍数完整代入（历史 PE、同业远期 PE[使用基准第 1 年预期 EPS]、历史 P/FCF、同业 P/FCF、同业 EV/EBIT、同业 EV/收入），并保留引擎自动计算的 **PEG 1.0x / PEGY 1.0x** 基准与当前 PEG。
+  EV 类倍数须先完成股权桥接；仅对真正缺失或 `01_data.md` 标注样本不足（<3 家）的同业倍数标 `N/A`，禁止用 1–2 家异常样本计算相对估值。
 
 ## 5. 敏感性（基准情景，每股价值）
 - 折现率 × 前 5 年增长率；折现率 × 永续增长率

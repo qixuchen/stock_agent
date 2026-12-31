@@ -10,6 +10,7 @@ automatic pruning of zero/inapplicable branches.
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -236,30 +237,34 @@ def _extract_market_snapshot(run_dir: Path) -> dict[str, str]:
     return out
 
 
-def _extract_relative_val_summary(run_dir: Path) -> str | None:
-    """Extract concise implied price range from 03_valuation.md §5 / §5.3 if available."""
-    vp = run_dir / "03_valuation.md"
-    if not vp.exists():
-        return None
+def _extract_relative_val_summary(run_dir: Path, facts: dict[str, Any] | None = None) -> str | None:
+    """Extract concise implied price range from 03_facts.json['relative'] (preferred) or 03_valuation.md."""
     prices: list[float] = []
-    for tbl in _extract_section_tables(vp, r"相对估值|5\.3"):
-        col_idx = -1
-        for idx, h in enumerate(tbl["headers"]):
-            if re.search(r"隐含.*每股|隐含股价|每股价值", h):
-                col_idx = idx
-                break
-        if col_idx < 0:
-            continue
-        for row in tbl["rows"]:
-            if col_idx >= len(row):
+    if facts and isinstance(facts.get("relative"), list):
+        for r in facts["relative"]:
+            v = r.get("implied_ps")
+            if isinstance(v, (int, float)) and math.isfinite(v) and v > 0:
+                prices.append(float(v))
+    vp = run_dir / "03_valuation.md"
+    if not prices and vp.exists():
+        for tbl in _extract_section_tables(vp, r"相对估值|5\.3"):
+            col_idx = -1
+            for idx, h in enumerate(tbl["headers"]):
+                if re.search(r"隐含.*每股|隐含股价|每股价值", h):
+                    col_idx = idx
+                    break
+            if col_idx < 0:
                 continue
-            m = re.search(r"\$?\s*([0-9][0-9,]*\.\d{1,2})", row[col_idx])
-            if m:
-                try:
-                    prices.append(float(m.group(1).replace(",", "")))
-                except ValueError:
-                    pass
-    if not prices:
+            for row in tbl["rows"]:
+                if col_idx >= len(row):
+                    continue
+                m = re.search(r"\$?\s*([0-9][0-9,]*\.\d{1,2})", row[col_idx])
+                if m:
+                    try:
+                        prices.append(float(m.group(1).replace(",", "")))
+                    except ValueError:
+                        pass
+    if not prices and vp.exists():
         saw_rel_row = False
         for tbl in _extract_section_tables(vp, r"反向估值与辅助验证|5\."):
             for row in tbl["rows"]:
@@ -1779,6 +1784,70 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         url=f"https://finance.yahoo.com/quote/{ticker}" if ticker else "",
     )
 
+    # PEG / PEGY growth-adjusted multiple node (Layer 2, aux branch)
+    peg_info = (facts.get("peg") or {}) if has_facts else {}
+    cur_peg = peg_info.get("current_peg")
+    cur_pegy = peg_info.get("current_pegy")
+    peg_y1_eps = peg_info.get("base_y1_eps")
+    peg_fwd_pe = peg_info.get("current_fwd_pe")
+    peg_g5 = peg_info.get("eps_cagr_5y")
+    peg_div_y = peg_info.get("fwd_div_yield")
+    peg1_ps = peg_info.get("peg1_implied_ps")
+    pegy1_ps = peg_info.get("pegy1_implied_ps")
+    peg_disp = (
+        f"PEG {cur_peg:.2f}x" + (f" / PEGY {cur_pegy:.2f}x" if cur_pegy is not None and (peg_div_y or 0) >= 0.005 else "")
+        if cur_peg is not None
+        else "待阶段 3 计算"
+    )
+    peg_tex_lines: list[str] = []
+    if cur_peg is not None and peg_fwd_pe is not None and peg_g5 is not None and peg_y1_eps is not None:
+        g5_pct = peg_g5 * 100.0
+        peg_tex_lines.append(
+            rf"\text{{当前 PEG}} &= \frac{{\text{{远期 PE}}}}{{g_{{\text{{EPS,5Y}}}} \times 100}} = \frac{{{peg_fwd_pe:.2f}}}{{{g5_pct:.1f}}} = \mathbf{{{cur_peg:.2f}\text{{x}}}}"
+        )
+        if peg1_ps is not None:
+            peg_tex_lines.append(
+                rf"V_{{\text{{PEG=1.0}}}} &= \text{{EPS}}_1 \times {g5_pct:.2f} = {tcur}{_tex_num(peg_y1_eps, 2)} \times {g5_pct:.2f} = \mathbf{{{tcur}{_tex_num(peg1_ps, 2)}}}"
+            )
+        if cur_pegy is not None and peg_div_y is not None and peg_div_y >= 0.005 and pegy1_ps is not None:
+            dy_pct = peg_div_y * 100.0
+            peg_tex_lines.append(
+                rf"\text{{当前 PEGY}} &= \frac{{{peg_fwd_pe:.2f}}}{{{g5_pct:.1f} + {dy_pct:.2f}}} = \mathbf{{{cur_pegy:.2f}\text{{x}}}},\quad V_{{\text{{PEGY=1.0}}}} = \mathbf{{{tcur}{_tex_num(pegy1_ps, 2)}}}"
+            )
+    peg_calc_tex = (r"\begin{aligned} " + r" \\ ".join(peg_tex_lines) + r" \end{aligned}") if peg_tex_lines else ""
+    peg_calc_text = (
+        f"当前远期 PE {peg_fwd_pe:.2f}x（现价 ÷ 基准 Y1 预期 EPS {cur}{_fnum(peg_y1_eps, 2)}）÷ 基准前 5 年 EPS 增速 {peg_g5*100:.1f}% = PEG {cur_peg:.2f}x；PEG=1.0x 隐含价 {cur}{_fnum(peg1_ps, 2)}"
+        + (f"；计入股息率 {peg_div_y*100:.2f}% 后 PEGY = {cur_pegy:.2f}x，PEGY=1.0x 隐含价 {cur}{_fnum(pegy1_ps, 2)}" if (cur_pegy is not None and (peg_div_y or 0) >= 0.005 and pegy1_ps is not None) else "")
+        if cur_peg is not None and peg_fwd_pe is not None and peg_g5 is not None
+        else "需阶段 3 完成基准 5 年 EPS 增速预测后自动生成。"
+    )
+    add_metric(
+        mid="peg_ratio",
+        name="市盈增长比（PEG / PEGY）",
+        short_name="PEG / PEGY",
+        category="市场估值倍数",
+        node_type="derived",
+        layer=2,
+        branch="aux",
+        aliases=["PEGY 1.0x基准", "PEGY 1.0x", "PEGY", "PEG 1.0x基准", "PEG 1.0x", "市盈增长比", "PEG"],
+        definition="彼得·林奇提出的成长匹配估值指标：用远期 PE 除以未来 5 年预期 EPS 年化增速（百分点）；PEG ≈ 1.0 通常代表估值与成长性大致匹配，<1 偏便宜，>2 偏贵。对高分红成熟股可进一步看计入股息率的 PEGY。",
+        formula="PEG = 当前远期 PE ÷ (前5年预期 EPS CAGR × 100)；PEGY = 当前远期 PE ÷ (前5年 EPS CAGR% + 股息率%)",
+        formula_latex=r"\text{PEG} = \frac{\text{PE}_{\text{fwd}}}{g_{\text{EPS,5Y}}(\%)},\quad \text{PEGY} = \frac{\text{PE}_{\text{fwd}}}{g_{\text{EPS,5Y}}(\%) + \text{股息率}(\%)}",
+        current_value=peg_disp,
+        calculation=peg_calc_text,
+        inputs=[
+            {"id": "current_price", "role": "当前股价分子"},
+            {"id": "eps", "role": "每股收益基准"},
+            {"id": "ebit_growth", "role": "驱动前 5 年 EPS 增速分母"},
+            {"id": "dividend_yield", "role": "PEGY 股息率项"},
+        ],
+        couplings=[
+            {"id": "pe_ratio", "role": "远期 PE 分子关联"},
+        ],
+        scenario_calculations=_uniform_sc_calc(peg_calc_tex, peg_calc_text),
+        source="03_model.py (valuation_core.py) → 03_facts.json",
+    )
+
     pfcf_str = mkt_snap.get("p_fcf") or "见 01_market.md"
     fcfy_str = mkt_snap.get("fcf_yield") or ""
     pfcf_tex = (
@@ -2226,7 +2295,7 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
         url="https://fred.stlouisfed.org/series/BAMLC0A1CAAAEY",
     )
 
-    rel_summary = _extract_relative_val_summary(run_dir)
+    rel_summary = _extract_relative_val_summary(run_dir, facts if has_facts else None)
     rel_val_str = rel_summary or ("见 03_valuation.md §5.3" if has_facts else "待阶段 3 计算")
     rel_tex = (
         rf"V_{{\text{{相对估值参考区间}}}} = \text{{{_tex_esc(rel_val_str)}}}"
@@ -2235,16 +2304,16 @@ def build_metrics_ledger(run_dir: Path) -> dict[str, Any]:
     )
     add_metric(
         mid="relative_val",
-        name="相对估值法（历史与同业倍数）",
+        name="相对估值法（历史、同业倍数与 PEG）",
         short_name="相对估值法",
         category="股东回报与辅助法",
         node_type="derived",
         layer=3,
         branch="aux",
         aliases=["相对估值法", "相对估值"],
-        definition="以公司自身历史估值中位数及可比同业中位数倍数为锚，测算市场按同类定价给予的隐含股价（纯事实倍数乘以当前正常化业绩，不依赖未来主观预测假设）。",
-        formula="PE/P-FCF 隐含股价 = 正常化每股指标 × 中位数倍数；EV 类倍数 = (经营指标 × EV倍数 − 净负债 + 非经营资产) ÷ 股本",
-        formula_latex=r"V_{\text{PE}} = \text{EPS}_0 \times \text{PE}_{\text{med}},\quad V_{\text{EV/EBIT}} = \frac{\text{EBIT}_0 \times (\text{EV/EBIT})_{\text{med}} - \text{净负债} + \text{非经营资产}}{N_0}",
+        definition="以公司自身历史估值中位数、可比同业中位数倍数及 PEG/PEGY 为锚，分股权倍数、企业价值倍数、成长匹配三组测算隐含每股价值。",
+        formula="PE/P-FCF 隐含股价 = 每股指标 × 中位数倍数；EV 类倍数 = (经营指标 × EV倍数 − 净负债 + 非经营资产) ÷ 股本；PEG=1.0 隐含价 = Y1 EPS × 5年EPS增速%",
+        formula_latex=r"V_{\text{PE}} = \text{EPS} \times \text{PE}_{\text{med}},\quad V_{\text{EV/EBIT}} = \frac{\text{EBIT}_0 \times (\text{EV/EBIT})_{\text{med}} - \text{净负债} + \text{非经营资产}}{N_0}",
         current_value=rel_val_str,
         calculation="对有效样本不足（<3 家）或基数受峰值 CapEx/一次性损益扭曲的倍数标 N/A 或降权，不强行估填。",
         scenario_calculations=_uniform_sc_calc(rel_tex, f"相对估值法隐含参考价 = {rel_val_str}"),

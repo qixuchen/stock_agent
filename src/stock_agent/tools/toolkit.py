@@ -654,6 +654,17 @@ class StageToolkit:
                                 ),
                             }
                         )
+                    if parsed_res.get("exit_code") == 0:
+                        from stock_agent.engine.valuation_core import audit_stage3_inputs_vs_upstream
+
+                        audit_warns = audit_stage3_inputs_vs_upstream(self.run_dir)
+                        if audit_warns:
+                            parsed_res["input_audit_warnings"] = audit_warns
+                            parsed_res["action_required"] = (
+                                "检测到以上阶段 3 参数漏传或口径问题，请立刻修正 03_model.py 并重新调用 "
+                                "write_and_run_model，待 input_audit_warnings 清零后再写入 03_valuation.md！"
+                            )
+                            result_str = _truncate_json(parsed_res)
                 self.written_artifacts["03_model.py"] = new_code
                 return result_str
 

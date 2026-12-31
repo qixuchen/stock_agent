@@ -588,6 +588,10 @@ function renderMarkdown(md, provPayload = null) {
     i = 1;
   }
 
+  const isTableSep = (s) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(s || "");
+  const isTableHeaderAt = (idx) =>
+    idx + 1 < lines.length && lines[idx].includes("|") && isTableSep(lines[idx + 1]);
+
   while (i < lines.length) {
     const line = lines[i];
 
@@ -628,11 +632,7 @@ function renderMarkdown(md, provPayload = null) {
     }
 
     // GFM Table
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(lines[i + 1])
-    ) {
+    if (isTableHeaderAt(i)) {
       const parseRow = (rowStr) => {
         let trimmed = rowStr.trim();
         if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
@@ -700,7 +700,8 @@ function renderMarkdown(md, provPayload = null) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,4}\s|```|\s*[-*•]\s+|\s*\d+\.\s+|\s*>)/.test(lines[i])
+      !/^(#{1,4}\s|```|\s*[-*•]\s+|\s*\d+\.\s+|\s*>)/.test(lines[i]) &&
+      !(pLines.length > 0 && isTableHeaderAt(i))
     ) {
       pLines.push(lines[i]);
       i++;

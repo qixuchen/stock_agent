@@ -9,6 +9,7 @@ accounting and valuation checks.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -509,16 +510,31 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
             "bond_equiv_value": bond_eq,
         }
 
-    # Relative valuation (with full intermediate EV, bridge adjustment, and vs-price %)
+    # Relative valuation (with full intermediate EV, bridge adjustment, PEG, and vs-price %)
+    base_sh_rows = base_res["sh"]["rows"]
+    base_y1_eps = float(base_sh_rows[0]["eps"]) if base_sh_rows else 0.0
+    base_y5_eps = float(base_sh_rows[4]["eps"]) if len(base_sh_rows) >= 5 else 0.0
+    eps0_norm = cfg.ni0 / cfg.shares0 if cfg.shares0 > 0 else 0.0
+    if eps0_norm > 0 and base_y5_eps > 0:
+        eps_cagr_5y = (base_y5_eps / eps0_norm) ** (1.0 / 5.0) - 1.0
+    else:
+        eps_cagr_5y = base_p.g1
+
     rel_results: list[dict[str, Any]] = []
     for label, (mult, ps_metric) in cfg.relative_multiples.items():
-        if mult is None or ps_metric is None:
+        # For forward PE multiples, automatically fall back to base-scenario Year-1 expected EPS
+        # when caller passes None (prevents unnecessary N/A when consensus forward EPS is absent).
+        eff_metric = ps_metric
+        is_fwd_pe = ("远期pe" in label.lower()) or ("forward pe" in label.lower())
+        if is_fwd_pe and mult is not None and eff_metric is None and base_y1_eps > 0:
+            eff_metric = base_y1_eps
+        if mult is None or eff_metric is None:
             rel_results.append(
                 {
                     "label": label,
                     "kind": "per_share",
                     "multiple": None,
-                    "metric": ps_metric,
+                    "metric": eff_metric,
                     "implied_ev": None,
                     "bridge_adj": None,
                     "implied_ps": None,
@@ -526,13 +542,13 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
                 }
             )
         else:
-            imp_ps = mult * ps_metric
+            imp_ps = mult * eff_metric
             rel_results.append(
                 {
                     "label": label,
                     "kind": "per_share",
                     "multiple": mult,
-                    "metric": ps_metric,
+                    "metric": eff_metric,
                     "implied_ev": None,
                     "bridge_adj": None,
                     "implied_ps": imp_ps,
@@ -568,6 +584,68 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
                     "vs_price_pct": (ps_imp / cfg.current_price - 1.0) if cfg.current_price > 0 else None,
                 }
             )
+
+    # Automatic PEG / PEGY relative valuation benchmark (Peter Lynch PEG = 1.0x on 5Y base EPS CAGR)
+    current_fwd_pe = (cfg.current_price / base_y1_eps) if (base_y1_eps > 0 and cfg.current_price > 0) else None
+    base_y1_dps = float(base_sh_rows[0]["dps"]) if base_sh_rows else 0.0
+    fwd_div_yield = (base_y1_dps / cfg.current_price) if (cfg.current_price > 0 and base_y1_dps > 0) else 0.0
+    g_pct_5y = eps_cagr_5y * 100.0
+    current_peg = (current_fwd_pe / g_pct_5y) if (current_fwd_pe is not None and g_pct_5y > 0.5) else None
+    pegy_denom = g_pct_5y + fwd_div_yield * 100.0
+    current_pegy = (current_fwd_pe / pegy_denom) if (current_fwd_pe is not None and pegy_denom > 0.5) else None
+    peg1_implied_ps = (g_pct_5y * base_y1_eps) if (base_y1_eps > 0 and g_pct_5y > 0.5) else None
+    pegy1_implied_ps = (pegy_denom * base_y1_eps) if (base_y1_eps > 0 and fwd_div_yield >= 0.005 and pegy_denom > 0.5) else None
+    peg_summary = {
+        "base_y1_eps": base_y1_eps if base_y1_eps > 0 else None,
+        "eps_cagr_5y": eps_cagr_5y,
+        "current_fwd_pe": current_fwd_pe,
+        "fwd_div_yield": fwd_div_yield,
+        "current_peg": current_peg,
+        "current_pegy": current_pegy,
+        "peg1_fair_pe": g_pct_5y if g_pct_5y > 0.5 else None,
+        "peg1_implied_ps": peg1_implied_ps,
+        "pegy1_fair_pe": pegy_denom if (fwd_div_yield >= 0.005 and pegy_denom > 0.5) else None,
+        "pegy1_implied_ps": pegy1_implied_ps,
+    }
+    if peg1_implied_ps is not None and current_peg is not None:
+        rel_results.append(
+            {
+                "label": f"PEG 1.0x 基准（当前PEG {current_peg:.2f}x，5年EPS增速 {g_pct_5y:.1f}%）",
+                "kind": "peg",
+                "multiple": g_pct_5y,
+                "metric": base_y1_eps,
+                "implied_ev": None,
+                "bridge_adj": None,
+                "implied_ps": peg1_implied_ps,
+                "vs_price_pct": (peg1_implied_ps / cfg.current_price - 1.0) if cfg.current_price > 0 else None,
+            }
+        )
+    else:
+        rel_results.append(
+            {
+                "label": "PEG 1.0x 基准",
+                "kind": "peg",
+                "multiple": None,
+                "metric": base_y1_eps if base_y1_eps > 0 else None,
+                "implied_ev": None,
+                "bridge_adj": None,
+                "implied_ps": None,
+                "vs_price_pct": None,
+            }
+        )
+    if pegy1_implied_ps is not None and current_pegy is not None:
+        rel_results.append(
+            {
+                "label": f"PEGY 1.0x 基准（含股息率 {fwd_div_yield*100:.2f}%，当前PEGY {current_pegy:.2f}x）",
+                "kind": "peg",
+                "multiple": pegy_denom,
+                "metric": base_y1_eps,
+                "implied_ev": None,
+                "bridge_adj": None,
+                "implied_ps": pegy1_implied_ps,
+                "vs_price_pct": (pegy1_implied_ps / cfg.current_price - 1.0) if cfg.current_price > 0 else None,
+            }
+        )
 
     # Sensitivity grids (base scenario; WACC ±0.5%/±1%, g1 ±1%/±2%, g_term ±0.5%; Ke fixed)
     wacc_grid = [base_p.wacc + d for d in (-0.01, -0.005, 0.0, 0.005, 0.01)]
@@ -681,6 +759,7 @@ def run_route_a(cfg: RouteAConfig) -> dict[str, Any]:
             ],
         },
         "relative": rel_results,
+        "peg": peg_summary,
         "sensitivity": {
             "wacc_grid": wacc_grid,
             "g1_grid": g1_grid,
@@ -763,6 +842,7 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
             "tax_rate": _clean(p.tax_rate),
             "payout_ratio": _clean(p.payout_ratio),
             "sbc_dilution_rate": _clean(p.sbc_dilution_rate),
+            "existing_debt_rate": _clean(p.existing_debt_rate),
             "marginal_debt_rate": _clean(p.marginal_debt_rate),
             "target_debt_to_ebit": _clean(p.target_debt_to_ebit),
             "wacc": _clean(p.wacc),
@@ -820,6 +900,13 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
         "shares0": _clean(cfg.shares0),
         "ebit0": _clean(cfg.ebit0),
         "ni0": _clean(cfg.ni0),
+        "pretax0_explicit": cfg.pretax0 is not None,
+        "pretax0": _clean(cfg.pretax0 if cfg.pretax0 is not None else cfg.ni0 / max(1.0 - res["scenarios"][cfg.base_scenario_key]["params"].tax_rate, 0.01)),
+        "aaa_bond_yield": _clean(cfg.aaa_bond_yield),
+        "paid_dividends": [
+            {"amount_per_share": _clean(d.amount_per_share), "pay_date": d.pay_date.isoformat()}
+            for d in cfg.paid_dividends
+        ],
         "base_scenario_key": cfg.base_scenario_key,
         "bridge": {
             "cash_and_marketable": _clean(cfg.bridge.cash_and_marketable),
@@ -829,6 +916,11 @@ def export_route_a_facts(res: dict[str, Any], path: str | Path = "03_facts.json"
             "equity_adjustment": _clean(cfg.bridge.equity_adjustment),
         },
         "scenarios": scens_out,
+        "relative": [
+            {k: _clean(v) for k, v in r.items()}
+            for r in (res.get("relative") or [])
+        ],
+        "peg": {k: _clean(v) for k, v in (res.get("peg") or {}).items()},
         "base_yearly_rows": base_yearly_out,
         "sensitivity": sens_out,
         "buy_prices": {
@@ -964,17 +1056,79 @@ def format_route_a_markdown(res: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    # 5.3 Relative valuation table
-    lines.append("### 5.3 相对估值法明细（历史与同业中位数）")
-    lines.append("|估值维度|目标基数|参考倍数|隐含企业价值 EV|股权桥接调整|隐含每股价值|相对现价|")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|")
-    for rel in res["relative"]:
-        mult_s = f"{rel['multiple']:.2f}x" if rel["multiple"] is not None else "N/A"
-        base_s = fnum(rel["metric"], 1) if rel.get("kind") == "ev" else fnum(rel["metric"], 2)
-        ev_s = fnum(rel.get("implied_ev"), 1) if rel.get("implied_ev") is not None else "—"
-        br_s = f"{rel['bridge_adj']:+,.1f}" if rel.get("bridge_adj") is not None else "—"
-        vs_s = f"{rel['vs_price_pct']*100:+.1f}%" if rel.get("vs_price_pct") is not None else "N/A"
-        lines.append(f"|{rel['label']}|{base_s}|{mult_s}|{ev_s}|{br_s}|{fnum(rel['implied_ps'],2)}|{vs_s}|")
+    # 5.3 Relative valuation (grouped by formula logic — no awkward mixed-unit wide table)
+    lines.append("### 5.3 相对估值法明细（按三类倍数分组）")
+    eq_rels = [r for r in res["relative"] if r.get("kind") == "per_share"]
+    ev_rels = [r for r in res["relative"] if r.get("kind") == "ev"]
+    peg = res.get("peg") or {}
+
+    def _infer_ps_metric_name(label: str) -> str:
+        ll = label.lower()
+        if "远期pe" in ll or "forward pe" in ll:
+            return "基准第1年预期EPS"
+        if "p/fcf" in ll:
+            return "TTM每股FCF"
+        if "pe" in ll:
+            return "TTM正常化EPS"
+        return "每股基数"
+
+    def _infer_ev_metric_name(label: str) -> str:
+        ll = label.lower()
+        if "ebit" in ll:
+            return "TTM正常化EBIT"
+        if "收入" in ll or "sales" in ll or "rev" in ll:
+            return "TTM营收"
+        return "经营基数"
+
+    if eq_rels:
+        lines.append("**① 股权倍数（每股指标 × 参考倍数 = 隐含每股价值）**")
+        for rel in eq_rels:
+            mname = _infer_ps_metric_name(rel["label"])
+            if rel["multiple"] is None or rel["implied_ps"] is None:
+                lines.append(f"- **{rel['label']}**：N/A（参考倍数或基数缺失）")
+            else:
+                vs_s = f"{rel['vs_price_pct']*100:+.1f}%" if rel.get("vs_price_pct") is not None else "N/A"
+                lines.append(
+                    f"- **{rel['label']}**：{mname} `{fnum(rel['metric'],2)}` × `{rel['multiple']:.2f}x` = "
+                    f"**`{fnum(rel['implied_ps'],2)}`**（相对现价 `{vs_s}`）"
+                )
+    if ev_rels:
+        lines.append("**② 企业价值倍数（总指标 × 倍数 = 隐含 EV → 股权桥接 ÷ 股本）**")
+        for rel in ev_rels:
+            mname = _infer_ev_metric_name(rel["label"])
+            if rel["multiple"] is None or rel["implied_ps"] is None:
+                lines.append(f"- **{rel['label']}**：N/A（参考倍数或基数缺失）")
+            else:
+                vs_s = f"{rel['vs_price_pct']*100:+.1f}%" if rel.get("vs_price_pct") is not None else "N/A"
+                br_s = f"{rel['bridge_adj']:+,.1f}" if rel.get("bridge_adj") is not None else "0.0"
+                lines.append(
+                    f"- **{rel['label']}**：{mname} `{fnum(rel['metric'],1)}` × `{rel['multiple']:.2f}x` = "
+                    f"隐含EV `{fnum(rel['implied_ev'],1)}` → 桥接 `{br_s}` ÷ `{fnum(cfg.shares0,1)}m`股 = "
+                    f"**`{fnum(rel['implied_ps'],2)}`**（相对现价 `{vs_s}`）"
+                )
+    lines.append("**③ 成长匹配倍数（PEG / PEGY）**")
+    if peg.get("current_peg") is not None and peg.get("peg1_implied_ps") is not None:
+        g_pct = (peg.get("eps_cagr_5y") or 0.0) * 100.0
+        peg_vs = (peg["peg1_implied_ps"] / cfg.current_price - 1.0) * 100.0 if cfg.current_price > 0 else float("nan")
+        cur_line = (
+            f"- **当前估值位置**：当前远期PE `{fnum(peg.get('current_fwd_pe'),2)}x`（现价÷基准Y1预期EPS `{fnum(peg.get('base_y1_eps'),2)}`）"
+            f"÷ 基准前5年EPS增速 `{g_pct:.1f}%` = **当前 PEG `{fnum(peg.get('current_peg'),2)}x`**"
+        )
+        if peg.get("current_pegy") is not None and (peg.get("fwd_div_yield") or 0.0) >= 0.005:
+            cur_line += f"；计入预期股息率 `{fpct(peg.get('fwd_div_yield'),2)}` 后 **当前 PEGY `{fnum(peg.get('current_pegy'),2)}x`**"
+        lines.append(cur_line)
+        lines.append(
+            f"- **PEG 1.0x 基准**：基准Y1预期EPS `{fnum(peg.get('base_y1_eps'),2)}` × 合理PE `{peg.get('peg1_fair_pe'):.2f}x`（=5年EPS增速）= "
+            f"**`{fnum(peg.get('peg1_implied_ps'),2)}`**（相对现价 `{peg_vs:+.1f}%`）"
+        )
+        if peg.get("pegy1_implied_ps") is not None and peg.get("pegy1_fair_pe") is not None:
+            pegy_vs = (peg["pegy1_implied_ps"] / cfg.current_price - 1.0) * 100.0 if cfg.current_price > 0 else float("nan")
+            lines.append(
+                f"- **PEGY 1.0x 基准**：基准Y1预期EPS `{fnum(peg.get('base_y1_eps'),2)}` × 合理PE `{peg.get('pegy1_fair_pe'):.2f}x`（=增速+股息率）= "
+                f"**`{fnum(peg.get('pegy1_implied_ps'),2)}`**（相对现价 `{pegy_vs:+.1f}%`）"
+            )
+    else:
+        lines.append("- **PEG 1.0x 基准**：N/A（基准前5年预期 EPS 增速不为正或不可计算）")
     lines.append("")
 
     # 6. Sensitivity tables
@@ -1140,3 +1294,201 @@ def run_route_d_growth(
     going_concern_ps = (eq0 * ((1.0 + ke) ** s)) / shares0
     adj_ps = going_concern_ps * (1.0 - failure_prob) + failure_recovery_ps * failure_prob
     return {"valid": True, "going_concern_ps": going_concern_ps, "per_share": adj_ps}
+
+
+def _extract_peer_table_median(sec7_text: str, col_aliases: tuple[str, ...]) -> bool:
+    """Return True if a Markdown table in 01_data.md §7 has a matching column AND a numeric median cell."""
+    lines = sec7_text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        col_idx = -1
+        for idx, c in enumerate(cells):
+            cl = c.lower()
+            if any(al.lower() in cl for al in col_aliases):
+                col_idx = idx
+                break
+        if col_idx < 0:
+            continue
+        # Scan subsequent rows of this table for a median row
+        for row in lines[i + 1 : i + 20]:
+            if not row.lstrip().startswith("|"):
+                break
+            rcells = [c.strip() for c in row.strip().strip("|").split("|")]
+            if not rcells:
+                continue
+            if "中位" in rcells[0] and col_idx < len(rcells):
+                val = rcells[col_idx]
+                if val and not re.search(r"N/A|缺失|样本不足|无意义|^[-—]+$", val, re.IGNORECASE):
+                    if re.search(r"\d+(?:\.\d+)?", val):
+                        return True
+    return False
+
+
+def _extract_hist_row_median(sec7_text: str, row_aliases: tuple[str, ...]) -> bool:
+    """Return True if a historical multiples table row (e.g. |PE|...|25.6|) has a numeric last cell (median)."""
+    for line in sec7_text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        first = cells[0].lower()
+        if any(first == al.lower() or first.startswith(al.lower() + " ") or first.startswith(al.lower() + "（") for al in row_aliases):
+            last = cells[-1]
+            if last and not re.search(r"N/A|缺失|样本不足|无意义|^[-—]+$", last, re.IGNORECASE):
+                if re.search(r"\d+(?:\.\d+)?", last):
+                    return True
+    return False
+
+
+def _extract_assumption_base_pcts(assumptions_md: str, row_keywords: tuple[str, ...]) -> list[float]:
+    """Extract numeric percentages from the Base column (4th column) of a matching row in 02_assumptions.md §B."""
+    for line in assumptions_md.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        if any(kw in cells[0] for kw in row_keywords):
+            # Parameter table layout: 参数 | 历史参考 | 悲观 | 基准 | 乐观 | 推导依据
+            base_cell = cells[3] if len(cells) >= 5 else cells[-1]
+            # Fall back to history column if base says "同左"
+            if "同左" in base_cell:
+                base_cell = cells[1]
+            return [float(m) for m in re.findall(r"(\d+(?:\.\d+)?)\s*%", base_cell)]
+    return []
+
+
+def audit_stage3_inputs_vs_upstream(run_dir: Path) -> list[str]:
+    """Deterministically detect omitted or mis-passed Route A inputs in 03_facts.json vs upstream files.
+
+    Catches all 6 real-world silent omission classes:
+    1. Omitted historical/peer relative multiples (EV/EBIT, EV/Sales, P/FCF, Forward PE, Historical PE)
+    2. Omitted explicit pretax0 when 01_data.md discloses pretax income
+    3. Omitted paid_dividends when 01_market.md discloses a post-BS dividend with actual pay date
+    4. Omitted aaa_bond_yield when 01_data.md §7 provides AAA/Aaa corporate bond yield
+    5. Omitted exog_growth1/2 or cash_interest_rate when 02_assumptions.md specifies non-zero values
+    6. Omitted or bond-only unweighted existing_debt_rate when finance leases >20% of debt
+    """
+    facts_path = run_dir / "03_facts.json"
+    if not facts_path.exists():
+        return []
+    try:
+        facts = json.loads(facts_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    if facts.get("route") != "A":
+        return []
+
+    data_md = (run_dir / "01_data.md").read_text(encoding="utf-8", errors="replace") if (run_dir / "01_data.md").exists() else ""
+    market_md = (run_dir / "01_market.md").read_text(encoding="utf-8", errors="replace") if (run_dir / "01_market.md").exists() else ""
+    assump_md = (run_dir / "02_assumptions.md").read_text(encoding="utf-8", errors="replace") if (run_dir / "02_assumptions.md").exists() else ""
+
+    warnings: list[str] = []
+    rel_list = facts.get("relative") or []
+
+    def _has_valid_rel(kws: tuple[str, ...]) -> bool:
+        for r in rel_list:
+            lbl = str(r.get("label", "")).lower()
+            if any(k.lower() in lbl for k in kws) and r.get("implied_ps") is not None:
+                return True
+        return False
+
+    # Extract §7 of 01_data.md (Historical Valuation, Peers & Discount Rate Inputs)
+    m_sec7 = re.search(r"^#{1,3}\s*7[\.\s、].*$", data_md, re.MULTILINE)
+    sec7 = data_md[m_sec7.start():] if m_sec7 else data_md
+
+    # 1. Relative multiples omissions
+    if _extract_peer_table_median(sec7, ("ev/ebit",)) and not _has_valid_rel(("ev/ebit",)):
+        warnings.append(
+            "相对估值漏传（EV/EBIT）：01_data.md 第 7 节有有效同业 EV/EBIT 中位数，但 03_model.py 的 ev_relative_multiples 未传入。"
+        )
+    if _extract_peer_table_median(sec7, ("ev/收入", "ev/sales", "ev/rev")) and not _has_valid_rel(("ev/收入", "ev/sales", "ev/rev")):
+        warnings.append(
+            "相对估值漏传（EV/收入）：01_data.md 第 7 节有有效同业 EV/收入中位数，但 03_model.py 的 ev_relative_multiples 未传入。"
+        )
+    if _extract_peer_table_median(sec7, ("远期pe", "forward pe")) and not _has_valid_rel(("远期pe", "forward pe")):
+        warnings.append(
+            "相对估值漏传（同业远期PE）：01_data.md 第 7 节有有效同业远期 PE 中位数，请在 relative_multiples 中传入（基数可传 None，引擎将自动使用基准第 1 年预期 EPS）。"
+        )
+    else:
+        # Check if Forward PE was accidentally multiplied by historical TTM EPS instead of Year-1 forward EPS
+        eps0_norm = (facts.get("ni0") or 0.0) / (facts.get("shares0") or 1.0)
+        y1_eps = (facts.get("peg") or {}).get("base_y1_eps")
+        if eps0_norm > 0 and y1_eps and abs(y1_eps - eps0_norm) / eps0_norm > 0.03:
+            for r in rel_list:
+                lbl = str(r.get("label", "")).lower()
+                if ("远期pe" in lbl or "forward pe" in lbl) and r.get("metric") is not None:
+                    if abs(float(r["metric"]) - eps0_norm) / eps0_norm < 0.015:
+                        warnings.append(
+                            f"同业远期PE基数错配：「{r['label']}」传入了历史 TTM EPS（{float(r['metric']):.2f}），"
+                            f"请将每股基数传为 None（引擎会自动采用基准第 1 年预期 EPS {float(y1_eps):.2f}）。"
+                        )
+    fcf_unavailable = bool(re.search(r"纯持续经营FCF未披露|FCF缺失|TTM(?:法定)?FCF缺失", data_md + "\n" + market_md))
+    if not fcf_unavailable:
+        has_hist_pfcf = _extract_hist_row_median(sec7, ("p/fcf",))
+        has_peer_pfcf = _extract_peer_table_median(sec7, ("p/fcf",))
+        if (has_hist_pfcf or has_peer_pfcf) and not _has_valid_rel(("p/fcf",)):
+            warnings.append(
+                "相对估值漏传（P/FCF）：01_data.md 第 7 节有有效历史/同业 P/FCF 中位数，但 03_model.py 的 relative_multiples 未传入。"
+            )
+    if _extract_hist_row_median(sec7, ("pe", "pe x")) and not _has_valid_rel(("历史pe", "historical pe")):
+        warnings.append(
+            "相对估值漏传（历史PE）：01_data.md 第 7 节有历史 PE 中位数，但 03_model.py 的 relative_multiples 未传入。"
+        )
+
+    # 2. Explicit pretax0 check
+    if facts.get("pretax0_explicit") is False and "税前利润" in data_md:
+        warnings.append(
+            "pretax0 漏传：01_data.md 披露了 TTM 税前利润，但 RouteAConfig 传入了 pretax0=None（导致引擎按税率反推）；请显式传入正常化 TTM 税前利润。"
+        )
+
+    # 3. Post-BS paid_dividends check
+    if market_md:
+        no_div_since_bs = bool(re.search(r"已支付(?:每股)?分红[^\n]{0,15}(?:无|0(?:\.00)?|未支付)|支付记录[^\n]{0,10}无", market_md))
+        has_pay_date = bool(re.search(r"(?:实际支付日|payable)[^\n]{0,45}20\d{2}-\d{2}-\d{2}", market_md, re.IGNORECASE))
+        if has_pay_date and not no_div_since_bs and not facts.get("paid_dividends"):
+            warnings.append(
+                "paid_dividends 漏传：01_market.md 披露了资产负债表日后已付分红与实际支付日，但 RouteAConfig 的 paid_dividends 为空 []！"
+            )
+
+    # 4. AAA bond yield check
+    if facts.get("aaa_bond_yield") is None and re.search(r"(?:AAA|Aaa)[^\n]{0,40}\d+(?:\.\d+)?%", sec7):
+        warnings.append(
+            "aaa_bond_yield 漏传：01_data.md 第 7 节有长期优质公司债（AAA/Aaa）收益率，但 RouteAConfig 传入了 None。"
+        )
+
+    # 5. Base scenario exog_growth, cash_interest_rate, and existing_debt_rate checks
+    base_key = facts.get("base_scenario_key", "基准")
+    base_sc = (facts.get("scenarios") or {}).get(base_key) or {}
+    if assump_md and base_sc:
+        exog_pcts = _extract_assumption_base_pcts(assump_md, ("非再投资增长",))
+        if any(v > 0.05 for v in exog_pcts) and (base_sc.get("exog_growth1") or 0) == 0 and (base_sc.get("exog_growth2") or 0) == 0:
+            warnings.append(
+                "exog_growth1/2 漏传：02_assumptions.md 基准情景明确设定了非零「非再投资增长率」，但 ScenarioParamsA 中均为 0。"
+            )
+
+        cash_pcts = _extract_assumption_base_pcts(assump_md, ("现金及有价证券收益率", "现金收益率"))
+        if any(v > 0.05 for v in cash_pcts) and (base_sc.get("cash_interest_rate") or 0) == 0:
+            warnings.append(
+                "cash_interest_rate 漏传：02_assumptions.md 基准情景明确设定了非零「现金及有价证券收益率」，但 ScenarioParamsA 传入了 0。"
+            )
+
+        debt_pcts = _extract_assumption_base_pcts(assump_md, ("存量债实际利率",))
+        if debt_pcts:
+            edr = base_sc.get("existing_debt_rate")
+            if edr is None:
+                warnings.append(
+                    "existing_debt_rate 漏传：02_assumptions.md 提供了「存量债实际利率」，但 ScenarioParamsA 传入了 None。"
+                )
+            elif len(debt_pcts) >= 2 and re.search(r"融资租赁占[^\n]{0,30}(?:>20%|超过20%)", data_md + "\n" + assump_md):
+                low_r, high_r = min(debt_pcts) / 100.0, max(debt_pcts) / 100.0
+                if (high_r - low_r) >= 0.01 and abs(float(edr) - low_r) < 0.0015:
+                    warnings.append(
+                        f"existing_debt_rate 疑似未加权：融资租赁占总债务 >20%，02_assumptions.md 分列了债券与租赁利率（{low_r*100:.2f}% / {high_r*100:.2f}%），"
+                        f"但模型仅传入了低息纯债利率 {float(edr)*100:.2f}%；请按债券与融资租赁余额加权平均后传入。"
+                    )
+
+    return warnings

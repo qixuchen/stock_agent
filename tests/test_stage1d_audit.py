@@ -583,3 +583,137 @@ async def test_llm_stream_idle_timeout_retries_and_recovers(tmp_path: Path) -> N
     assert tcs == []
     assert usage == (11, 7, 18)
     assert any(e.get("type") == "warning" and "流式响应空闲超时" in e.get("message", "") for e in events)
+
+
+def test_stage3_peg_pegy_forward_pe_autofill_and_input_audit(tmp_path: Path) -> None:
+    """Verify Route A automatically computes PEG/PEGY, auto-fills Forward PE with Y1 EPS,
+    and audit_stage3_inputs_vs_upstream catches all 6 omission/mismatch classes.
+    """
+    from datetime import date
+    from stock_agent.engine.valuation_core import (
+        BridgeItems,
+        PaidDividend,
+        RouteAConfig,
+        ScenarioParamsA,
+        audit_stage3_inputs_vs_upstream,
+        export_route_a_facts,
+        format_route_a_markdown,
+        run_route_a,
+    )
+
+    bridge = BridgeItems(cash_and_marketable=5000.0, total_debt=10000.0)
+    scens = {
+        "悲观": ScenarioParamsA("悲观", 0.06, 0.04, 0.25, 0.20, 0.24, 0.20, 0.20, 0.20, 0.30, 0.004, 0.055, 1.0, 0.095, 0.09, 0.025, 18.0, existing_debt_rate=0.0125),
+        "基准": ScenarioParamsA("基准", 0.12, 0.08, 0.30, 0.22, 0.30, 0.27, 0.25, 0.20, 0.30, 0.003, 0.055, 1.0, 0.095, 0.09, 0.035, 24.0, existing_debt_rate=0.0125),
+        "乐观": ScenarioParamsA("乐观", 0.16, 0.10, 0.35, 0.25, 0.33, 0.30, 0.28, 0.19, 0.30, 0.002, 0.052, 1.0, 0.095, 0.09, 0.040, 28.0, existing_debt_rate=0.0125),
+    }
+
+    # Intentionally omit EV multiples, P/FCF, pretax0, paid_dividends, aaa_bond_yield, exog_growth, cash_interest_rate
+    cfg_bad = RouteAConfig(
+        company="DemoCorp",
+        ticker="DEMO",
+        currency="USD",
+        start_date=date(2026, 9, 30),
+        price_date=date(2026, 12, 30),
+        current_price=180.0,
+        ebit0=10000.0,
+        ni0=7500.0,
+        pretax0=None,
+        shares0=1000.0,
+        bridge=bridge,
+        scenarios=scens,
+        paid_dividends=[],
+        aaa_bond_yield=None,
+        relative_multiples={
+            "历史PE中位数": (25.0, 7.5),
+            "同业远期PE中位数": (20.0, None),  # auto-fills with base Y1 EPS!
+        },
+        ev_relative_multiples={},
+    )
+    res_bad = run_route_a(cfg_bad)
+    md_bad = format_route_a_markdown(res_bad)
+
+    # 1. Forward PE auto-filled with Y1 EPS (not N/A!)
+    fwd_row = next(r for r in res_bad["relative"] if r["label"] == "同业远期PE中位数")
+    y1_eps = res_bad["scenarios"]["基准"]["sh"]["rows"][0]["eps"]
+    assert fwd_row["implied_ps"] == pytest.approx(20.0 * y1_eps, rel=1e-6)
+
+    # 2. PEG 1.0x and PEGY 1.0x automatically computed and rendered
+    assert res_bad["peg"]["current_peg"] is not None and res_bad["peg"]["current_peg"] > 0
+    assert res_bad["peg"]["current_pegy"] is not None and res_bad["peg"]["current_pegy"] > 0
+    assert "PEG 1.0x 基准" in md_bad
+    assert "PEGY 1.0x 基准" in md_bad
+
+    # 3. Audit catches all upstream omissions
+    (tmp_path / "01_data.md").write_text(
+        "# 3. 核心历史\n|项目|TTM|\n|---|---:|\n|税前利润|9,400|\n融资租赁占总债务 >20%\n"
+        "# 7. 历史估值、同业及折现率输入\n"
+        "|倍数|FY25|中位数|\n|---|---:|---:|\n|PE|24.0|25.0|\n|P/FCF|26.0|27.0|\n"
+        "|公司|远期PE|P/FCF|EV/EBIT|EV/收入|\n|---|---:|---:|---:|---:|\n"
+        "|PEER1|20.0|22.0|18.0|5.0|\n|中位数|20.0|22.0|18.0|5.0|\n"
+        "长期优质公司债 AAA 5.65%\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "01_market.md").write_text(
+        "最新资产负债表日后已付分红：$1.00，实际支付日：2026-12-15\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "02_assumptions.md").write_text(
+        "|参数|历史参考|悲观|基准|乐观|推导依据|\n|---|---|---|---|---|---|\n"
+        "|前/后5年非再投资增长率|—|0%/0%|2.0%/1.0%|3%/2%|提价|\n"
+        "|现金及有价证券收益率|—|3.5%|4.0%|4.2%|利息|\n"
+        "|存量债实际利率：债券/融资租赁|1.25% / 3.8%|同左|同左|同左|分列|\n",
+        encoding="utf-8",
+    )
+    export_route_a_facts(res_bad, tmp_path / "03_facts.json")
+    warns = audit_stage3_inputs_vs_upstream(tmp_path)
+    joined = "\n".join(warns)
+    assert "EV/EBIT" in joined
+    assert "EV/收入" in joined
+    assert "P/FCF" in joined
+    assert "pretax0" in joined
+    assert "paid_dividends" in joined
+    assert "aaa_bond_yield" in joined
+    assert "exog_growth1/2" in joined
+    assert "cash_interest_rate" in joined
+    assert "existing_debt_rate 疑似未加权" in joined
+
+    # 4. Once all fields are properly passed, audit returns 0 warnings!
+    scens_ok = {
+        k: ScenarioParamsA(
+            v.name, v.g1, v.g2, v.ri1, v.ri2, v.roiic1, v.roiic2, v.roiic_term,
+            v.tax_rate, v.payout_ratio, v.sbc_dilution_rate, v.marginal_debt_rate,
+            v.target_debt_to_ebit, v.ke, v.wacc, v.g_term, v.exit_pe,
+            existing_debt_rate=0.0295, exog_growth1=0.02, exog_growth2=0.01, cash_interest_rate=0.04,
+        )
+        for k, v in scens.items()
+    }
+    cfg_ok = RouteAConfig(
+        company="DemoCorp",
+        ticker="DEMO",
+        currency="USD",
+        start_date=date(2026, 9, 30),
+        price_date=date(2026, 12, 30),
+        current_price=180.0,
+        ebit0=10000.0,
+        ni0=7500.0,
+        pretax0=9400.0,
+        shares0=1000.0,
+        bridge=bridge,
+        scenarios=scens_ok,
+        paid_dividends=[PaidDividend(1.0, date(2026, 12, 15))],
+        aaa_bond_yield=0.0565,
+        relative_multiples={
+            "历史PE中位数": (25.0, 7.5),
+            "同业远期PE中位数": (20.0, None),
+            "历史P/FCF中位数": (27.0, 7.0),
+            "同业P/FCF中位数": (22.0, 7.0),
+        },
+        ev_relative_multiples={
+            "同业EV/EBIT中位数": (18.0, 10000.0),
+            "同业EV/收入中位数": (5.0, 25000.0),
+        },
+    )
+    res_ok = run_route_a(cfg_ok)
+    export_route_a_facts(res_ok, tmp_path / "03_facts.json")
+    assert audit_stage3_inputs_vs_upstream(tmp_path) == []

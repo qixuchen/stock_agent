@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-import httpx
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError
 
 LLM_CONNECT_TIMEOUT_S = 30.0
@@ -218,12 +217,7 @@ class IsolatedStageSession:
         client = AsyncOpenAI(
             api_key=self.settings.llm_api_key,
             base_url=self.settings.llm_base_url,
-            timeout=httpx.Timeout(
-                connect=LLM_CONNECT_TIMEOUT_S,
-                read=LLM_FIRST_BYTE_TIMEOUT_S,
-                write=60.0,
-                pool=30.0,
-            ),
+            timeout=LLM_FIRST_BYTE_TIMEOUT_S,  # Plain float works with both httpx and httpx2
             max_retries=0,  # Route all retries through _call_completion_with_retry with UI logs
         )
 
