@@ -58,6 +58,7 @@ class UpdateSettingsRequest(BaseModel):
     llm_model_stage_1d: str | None = None
     llm_model_stage_2: str | None = None
     llm_model_stage_3: str | None = None
+    llm_model_stage_3b: str | None = None
     llm_model_stage_4: str | None = None
     sec_user_agent: str | None = None
     tavily_api_key: str | None = None

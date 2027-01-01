@@ -71,6 +71,61 @@ def _lookup_cik_from_cache(ticker: str, cache_dir: Path, library_dir: Path | Non
     return None, ""
 
 
+_PAY_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2}|[A-Za-z]+\s+\d{1,2},\s+20\d{4})")
+
+
+def _extract_verified_div_pay_date(ref_mkt: str, ex_date: str) -> str | None:
+    """Extract an already SEC-verified payment date for ex_date from reference 01_market.md.
+
+    Supports both:
+    1. Markdown table layout where '实际支付日'/'支付日' is a column header and the
+       payment date sits in the matching data row.
+    2. Inline text layout where '支付日: YYYY-MM-DD' appears near ex_date.
+    """
+    if not ref_mkt or not ex_date:
+        return None
+    ex_short = ex_date[5:] if len(ex_date) == 10 else ""
+    lines = ref_mkt.splitlines()
+
+    # 1. Markdown table parser: find table with a payment-date column
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if (
+            "|" in ln
+            and i + 1 < len(lines)
+            and re.match(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$", lines[i + 1])
+        ):
+            headers = [c.strip() for c in ln.strip("|").split("|")]
+            pay_col = next(
+                (idx for idx, h in enumerate(headers) if re.search(r"实际支付日|支付日|pay(?:ment|able)?\s*date", h, re.IGNORECASE)),
+                None,
+            )
+            i += 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                row_text = lines[i]
+                cells = [c.strip() for c in row_text.strip("|").split("|")]
+                row_matches_ex = (ex_date in row_text) or (bool(ex_short) and ex_short in row_text and ex_date[:4] in row_text)
+                if pay_col is not None and row_matches_ex and pay_col < len(cells):
+                    m = _PAY_DATE_RE.search(cells[pay_col])
+                    if m and "待核查" not in cells[pay_col]:
+                        return m.group(1)
+                i += 1
+            continue
+        i += 1
+
+    # 2. Inline fallback when ex_date is mentioned in ref_mkt
+    if ex_date in ref_mkt:
+        m = re.search(
+            r"(?:实际支付日|支付日|payable)[^0-9\n]{0,20}(20\d{2}-\d{2}-\d{2}|[A-Za-z]+\s+\d{1,2},\s+20\d{4})",
+            ref_mkt,
+            re.IGNORECASE,
+        )
+        if m:
+            return m.group(1)
+    return None
+
+
 def _latest_sec_filings_from_submissions(sub_data: dict[str, Any]) -> dict[str, dict[str, str]]:
     """Extract the newest 10-K, 10-Q, material 8-K (Item 2.02/1.01), and 8-K Item 8.01 metadata."""
     recent = (sub_data.get("filings") or {}).get("recent") or {}
@@ -934,17 +989,10 @@ class CompanyLibrary:
             for dv in divs_after:
                 ex_d = str(dv.get("ex_dividend_date", ""))
                 amt = dv.get("amount_per_share")
-                # Check if reference 01_market.md already verified this exact ex-dividend date with SEC payment date
-                pay_m = None
-                if ref_mkt and ex_d in ref_mkt:
-                    pay_m = re.search(
-                        r"(?:实际支付日|支付日|payable)[^0-9]{0,15}(20\d{2}-\d{2}-\d{2}|[A-Za-z]+\s+\d{1,2},\s+20\d{4})",
-                        ref_mkt,
-                        re.IGNORECASE,
-                    )
-                if pay_m:
+                verified_pay_date = _extract_verified_div_pay_date(ref_mkt, ex_d)
+                if verified_pay_date:
                     div_note_lines.append(
-                        f"|{ex_d}|${float(amt):.4f}|[事实] 沿用同财报期 SEC 核验支付日：{pay_m.group(1)}|"
+                        f"|{ex_d}|${float(amt):.4f}|[事实] 沿用同财报期 SEC 核验支付日：{verified_pay_date}|"
                     )
                 else:
                     all_verified = False
@@ -1007,9 +1055,10 @@ class CompanyLibrary:
         ]
         content = "\n".join(lines)
         (run_dir / "01_market.md").write_text(content, encoding="utf-8")
-        # Also update reference copy in library
-        if self.snapshot_dir(sym).exists():
-            (self.snapshot_dir(sym) / "01_market_ref.md").write_text(content, encoding="utf-8")
+        # Only update reference copy in library if we did not downgrade an existing verified dividend reference
+        ref_snap_path = self.snapshot_dir(sym) / "01_market_ref.md"
+        if self.snapshot_dir(sym).exists() and (div_status == "OK" or not ref_snap_path.exists()):
+            ref_snap_path.write_text(content, encoding="utf-8")
         return {
             "status": "PARTIAL" if "PARTIAL" in status_line else "OK",
             "price": price,

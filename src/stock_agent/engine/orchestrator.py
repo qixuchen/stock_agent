@@ -513,7 +513,7 @@ class PipelineOrchestrator:
         elif action == "phase_2":
             seq, end_status = ["2"], "awaiting_checkpoint_2"
         elif action == "phase_3":
-            seq, end_status = ["3", "4"], "completed"
+            seq, end_status = ["3", "3b", "4"], "completed"
         elif action == "single":
             if not stage_id or stage_id not in STAGES:
                 raise ValueError(f"无效的阶段 ID：{stage_id}")

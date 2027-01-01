@@ -1969,3 +1969,92 @@ html, body {
   outline: none;
   border-color: var(--primary);
 }
+
+/* Artifact Section Jump Chips & Highlight */
+.artifact-jump-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.artifact-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.artifact-jump-btn:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+@keyframes artifactJumpFlash {
+  0% { background-color: #fef08a; box-shadow: 0 0 0 4px rgba(250, 204, 21, 0.45); }
+  70% { background-color: #fef9c3; box-shadow: 0 0 0 2px rgba(250, 204, 21, 0.25); }
+  100% { background-color: transparent; box-shadow: none; }
+}
+.artifact-jump-highlight {
+  animation: artifactJumpFlash 2.6s ease-out;
+  border-radius: 6px;
+}
+
+/* Option B: Formula Symbol Badges & Bidirectional Hover Highlight */
+.dag-io-left-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.dag-io-sym {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 13px;
+  line-height: 1.1;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+.dag-io-sym .katex {
+  font-size: 0.96em;
+}
+.dag-io-card:hover .dag-io-sym,
+.dag-io-card.card-sym-active .dag-io-sym {
+  background: #fef08a;
+  border-color: #eab308;
+  color: #713f12;
+  transform: scale(1.03);
+}
+.dag-io-card.card-sym-active {
+  border-color: #eab308 !important;
+  background: #fefce8 !important;
+  box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.35);
+}
+.formula-linked-box [data-sym-ids] {
+  display: inline-block;
+  padding: 1px 4px;
+  margin: 0 1px;
+  border-radius: 5px;
+  cursor: pointer;
+  border-bottom: 1.5px dashed rgba(37, 99, 235, 0.45);
+  transition: background 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+}
+.formula-linked-box [data-sym-ids]:hover,
+.formula-linked-box [data-sym-ids].sym-active {
+  background: #fef08a;
+  color: #713f12;
+  border-bottom-color: #ca8a04;
+  box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.38);
+}

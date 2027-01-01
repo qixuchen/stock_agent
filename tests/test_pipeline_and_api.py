@@ -256,6 +256,28 @@ async def test_full_six_stage_mcd_pipeline_with_mock_llm(tmp_path: Path) -> None
                     )
                 return _resp("Stage 3 complete")
 
+            if "# 输出结构：03b_critique.md" in user_prompt:
+                if not has_tool_results:
+                    return _resp(
+                        tool_calls=[
+                            _tc(
+                                "c1",
+                                "write_stage_artifact",
+                                {
+                                    "filename": "03b_critique.md",
+                                    "content": (
+                                        "STATUS: OK\n"
+                                        "## 1. 估值方法与子倍数采信总览表\n"
+                                        "| 估值方法 / 子倍数 | 基准结果 | 决策角色 | 偏差方向 | 一句话核心判定 |\n"
+                                        "|---|---:|---|---|---|\n"
+                                        "| 现金流折现法（DCF） | $250 | 主定价锚 | 双向高敏感 | 适用 |\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
+                return _resp("Stage 3B complete")
+
             if "# 报告结构：04_report.md" in user_prompt:
                 if not has_tool_results:
                     return _resp(
@@ -290,9 +312,11 @@ async def test_full_six_stage_mcd_pipeline_with_mock_llm(tmp_path: Path) -> None
         st2 = orch.store.get_state(run_id)
         assert st2["pipeline_status"] == "awaiting_checkpoint_2"
 
-        # Phase 3: 3 (real Python 03_model.py) -> 4 -> completed
-        await orch._run_sequence(run_id, ["3", "4"], "completed")
+        # Phase 3: 3 (real Python 03_model.py) -> 3b -> 4 -> completed
+        await orch._run_sequence(run_id, ["3", "3b", "4"], "completed")
         st3 = orch.store.get_state(run_id)
         assert st3["pipeline_status"] == "completed"
+        assert st3["stages"]["3b"]["artifact_status"] == "OK"
+        assert "主定价锚" in orch.store.read_artifact(run_id, "03b_critique.md")
         assert "BASE_PER_SHARE=" in orch.store.read_model_output(run_id)
         assert "McDonald's (MCD)" in orch.store.read_artifact(run_id, "04_report.md")

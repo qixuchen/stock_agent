@@ -788,6 +788,21 @@ class StageToolkit:
                 if seg_err:
                     return _truncate_json({"error": seg_err})
 
+        if self.stage_id == "3b" and clean_name == "03b_critique.md":
+            from stock_agent.engine.stages import parse_artifact_status
+
+            st_3b, _ = parse_artifact_status(content)
+            if st_3b == "BLOCKED":
+                return _truncate_json(
+                    {
+                        "error": (
+                            "REJECTED: Stage 3B is a methodology critique stage and is NOT permitted "
+                            "to output STATUS: BLOCKED. Use STATUS: OK or STATUS: PARTIAL and explain "
+                            "which valuation methods are distorted or excluded."
+                        )
+                    }
+                )
+
         if self.stage_id == "4" and clean_name == "04_report.md" and self.pre_stage4_audit_passed:
             from stock_agent.engine.stages import parse_artifact_status
 

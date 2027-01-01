@@ -1143,7 +1143,9 @@ def _canonical_assumption_key(label: str) -> str | None:
         return "cash_rate"
     if re.search(r"债务利率|存量债|新增债", s):
         return "debt_rate"
-    if re.search(r"目标.*负债|资本结构", s):
+    if re.search(r"资本结构|目标债务.*总资本|债务.*总资本", s):
+        return "target_debt_weight"
+    if re.search(r"目标.*(?:负债|债务)", s):
         return "target_lev"
     return None
 
@@ -1404,14 +1406,14 @@ def build_artifact_provenance(
             library_dir=library_dir,
         )
 
-    # 2. Stage 2 assumptions provenance for 02_assumptions.md, 03_valuation.md, and 04_report.md
-    if clean in ("02_assumptions.md", "03_valuation.md", "04_report.md"):
+    # 2. Stage 2 assumptions provenance for 02_assumptions.md, 03_valuation.md, 03b_critique.md, and 04_report.md
+    if clean in ("02_assumptions.md", "03_valuation.md", "03b_critique.md", "04_report.md"):
         assumptions_map = build_assumptions_provenance(run_dir)
 
     # 3. Valuation facts (summary + 10-year forecast + sensitivity)
     facts_loaded: dict[str, Any] | None = None
     facts_path = run_dir / "03_facts.json"
-    if facts_path.exists() and clean in ("03_valuation.md", "04_report.md", "01_market.md"):
+    if facts_path.exists() and clean in ("03_valuation.md", "03b_critique.md", "04_report.md", "01_market.md"):
         try:
             facts_loaded = normalize_facts_payload(json.loads(facts_path.read_text(encoding="utf-8")))
             all_entries = build_route_a_provenance(facts_loaded)
@@ -1432,7 +1434,7 @@ def build_artifact_provenance(
             auto_entries = []
 
     # 4. Append prose-level assumption hover entries (lower priority than exact DCF/IRR outputs)
-    if clean in ("03_valuation.md", "04_report.md") and (assumptions_map or facts_loaded):
+    if clean in ("03_valuation.md", "03b_critique.md", "04_report.md") and (assumptions_map or facts_loaded):
         prose_assumps = _build_assumption_prose_entries(assumptions_map, facts_loaded)
         auto_entries = sorted(auto_entries + prose_assumps, key=lambda e: int(e.get("priority", 0)), reverse=True)
 

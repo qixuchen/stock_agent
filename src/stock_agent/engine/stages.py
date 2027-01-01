@@ -15,6 +15,7 @@ class StageSpec:
     prompt_file: str
     input_files: tuple[str, ...]
     output_files: tuple[str, ...]
+    optional_input_files: tuple[str, ...] = ()
     forbidden_files: tuple[str, ...] = ()
     allowed_tools: tuple[str, ...] = ()
     requires_python_exec: bool = False
@@ -143,23 +144,38 @@ STAGES: dict[str, StageSpec] = {
         blind_to_market=False,
         description="编写并实际运行 03_model.py，输出三情景估值、反向估值、敏感性与校验表。",
     ),
+    "3b": StageSpec(
+        id="3b",
+        label="3B",
+        title="方法评议",
+        prompt_file="3b_critique.md",
+        input_files=("01_data.md", "01_market.md", "02_assumptions.md", "03_valuation.md"),
+        output_files=("03b_critique.md",),
+        forbidden_files=(),
+        allowed_tools=(
+            "write_stage_artifact",
+        ),
+        blind_to_market=False,
+        description="结合 Python 异常诊断简报，逐项深度评估 4 大估值方法及各相对估值子倍数的合理性、失真机制、偏差方向与采信角色。",
+    ),
     "4": StageSpec(
         id="4",
         label="4",
         title="最终报告",
         prompt_file="4_report.md",
         input_files=("01_data.md", "01_market.md", "02_assumptions.md", "03_valuation.md"),
+        optional_input_files=("03b_critique.md",),
         output_files=("04_report.md",),
         forbidden_files=(),
         allowed_tools=(
             "write_stage_artifact",
         ),
         blind_to_market=False,
-        description="基于全部上游产物撰写精炼的最终估值报告（不检索、不重算、不引入新数字）。",
+        description="基于全部上游产物与 3B 方法论评议撰写精炼的最终估值报告（不检索、不重算、不引入新数字）。",
     ),
 }
 
-STAGE_ORDER: tuple[str, ...] = ("1a", "1b", "1c", "1d", "2", "3", "4")
+STAGE_ORDER: tuple[str, ...] = ("1a", "1b", "1c", "1d", "2", "3", "3b", "4")
 
 ALL_ARTIFACTS: tuple[str, ...] = (
     "01a_core.md",
@@ -170,6 +186,7 @@ ALL_ARTIFACTS: tuple[str, ...] = (
     "02_assumptions.md",
     "03_model.py",
     "03_valuation.md",
+    "03b_critique.md",
     "04_report.md",
 )
 

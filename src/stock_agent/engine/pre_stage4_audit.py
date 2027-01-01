@@ -104,6 +104,9 @@ def run_pre_stage4_audit(run_dir: Path) -> PreStage4AuditResult:
         # Legacy runs without 03_facts.json (e.g. Route B/C/D or pre-upgrade runs)
         notes.append("未发现 03_facts.json，已验证上游文件均非 BLOCKED 且 03_valuation.md 已生成。")
 
+    if not hard_errors and (run_dir / "03b_critique.md").exists():
+        notes.append("已就绪 03b_critique.md（阶段 3B 方法论评议），请在 §1.2 与 §6 中严格承接其决策角色与偏差方向裁决。")
+
     passed = len(hard_errors) == 0
     banner = ""
     if passed:

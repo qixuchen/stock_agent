@@ -9,6 +9,7 @@ const ARTIFACT_TO_STAGE = {
   "02_assumptions.md": "2",
   "03_model.py": "3",
   "03_valuation.md": "3",
+  "03b_critique.md": "3b",
   "04_report.md": "4",
 };
 
@@ -19,6 +20,7 @@ const STAGE_PRIMARY_ARTIFACT = {
   "1d": "01d_audit.md",
   "2": "02_assumptions.md",
   "3": "03_valuation.md",
+  "3b": "03b_critique.md",
   "4": "04_report.md",
 };
 
@@ -880,12 +882,12 @@ function renderHeader() {
       primaryBtn.textContent = "确认数据，运行阶段 2";
       primaryBtn.dataset.action = "phase_2";
     } else if (r.pipeline_status === "awaiting_checkpoint_2") {
-      primaryBtn.textContent = "确认参数，运行阶段 3 & 4";
+      primaryBtn.textContent = "确认参数，运行阶段 3 → 4";
       primaryBtn.dataset.action = "phase_3";
     } else if (r.pipeline_status === "error" && r.current_stage) {
       const lbl = (state.meta.stages[r.current_stage] || {}).label || r.current_stage;
       if (r.current_stage === "3") {
-        primaryBtn.textContent = "重试阶段 3 & 4";
+        primaryBtn.textContent = "重试阶段 3 → 4";
         primaryBtn.dataset.action = "phase_3";
       } else {
         primaryBtn.textContent = `重试阶段 ${lbl}`;
@@ -1116,21 +1118,42 @@ function metricValueInScenario(m, sc) {
   return sv[sc] || m.current_value || "";
 }
 
-function renderKatexBox(tex, fallbackText, extraCls = "") {
+function renderKatexBox(tex, fallbackText, extraCls = "", enableSymLinks = false) {
   const cleanTex = String(tex || "").trim();
   if (cleanTex && typeof window !== "undefined" && window.katex) {
     try {
-      const rendered = window.katex.renderToString(cleanTex, {
+      const opts = {
         displayMode: true,
         throwOnError: false,
         strict: false,
-      });
+      };
+      if (enableSymLinks) {
+        opts.trust = (ctx) => ctx.command === "\\htmlData" || ctx.command === "\\htmlClass";
+      }
+      const rendered = window.katex.renderToString(cleanTex, opts);
       return `<div class="katex-box ${extraCls}">${rendered}</div>`;
     } catch {
       /* fallback to plain mono box */
     }
   }
   return `<div class="metric-box mono-box">${escapeHtml(fallbackText || "")}</div>`;
+}
+
+function renderInlineKatexSym(tex) {
+  const cleanTex = String(tex || "").trim();
+  if (!cleanTex) return "";
+  if (typeof window !== "undefined" && window.katex) {
+    try {
+      return window.katex.renderToString(cleanTex, {
+        displayMode: false,
+        throwOnError: false,
+        strict: false,
+      });
+    } catch {
+      /* fallback */
+    }
+  }
+  return escapeHtml(cleanTex);
 }
 
 function metricTypePillsHtml(m) {
@@ -1388,11 +1411,18 @@ function renderMetricDetail(metricId) {
           ? `<span class="dag-chg-tag ${sc === "悲观" ? "bear" : "bull"}">Δ变动</span>`
           : "";
         const roleTag = r.coupling ? `虚线迭代耦合 · ${r.role || "反馈"}` : (r.role || "上游输入");
+        const symTex = r.symbol_latex || pm.symbol_latex || "";
+        const symBadgeHtml = symTex
+          ? `<span class="dag-io-sym" title="对应上方公式中的符号">${renderInlineKatexSym(symTex)}</span>`
+          : "";
         return `
           <button class="dag-io-card ${cls}" data-jump-metric="${escapeHtml(pm.id)}" type="button">
-            <div class="dag-io-left">
-              <span class="dag-io-role">${escapeHtml(roleTag)}</span>
-              <span class="dag-io-name">${escapeHtml(pm.short_name || pm.name)}</span>
+            <div class="dag-io-left-wrap">
+              ${symBadgeHtml}
+              <div class="dag-io-left">
+                <span class="dag-io-role">${escapeHtml(roleTag)}</span>
+                <span class="dag-io-name">${escapeHtml(pm.short_name || pm.name)}</span>
+              </div>
             </div>
             <div class="dag-io-right">
               ${chgTag}
@@ -1493,9 +1523,77 @@ function renderMetricDetail(metricId) {
     `;
   }
 
+function buildArtifactJumpHtml(sourceText, fallbackKeyword) {
+  const src = String(sourceText || "");
+  const re = /\b((?:01a_core|01b_history|01_market|01_data|01d_audit|02_assumptions|03_valuation|03b_critique|04_report)\.md)(?:\s*§\s*([A-Za-z0-9.]+))?/g;
+  const seen = new Set();
+  const chips = [];
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const file = m[1];
+    const sec = m[2] || "";
+    const key = `${file}#${sec}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const label = sec ? `${file} §${sec}` : file;
+    chips.push(
+      `<button type="button" class="artifact-jump-btn" data-jump-file="${escapeHtml(file)}" data-jump-sec="${escapeHtml(sec)}" data-jump-kw="${escapeHtml(fallbackKeyword || "")}" title="点击切换并在左侧定位到 ${escapeHtml(label)}">📍 定位 ${escapeHtml(label)}</button>`
+    );
+  }
+  return chips.length ? `<div class="artifact-jump-row">${chips.join("")}</div>` : "";
+}
+
+async function jumpToArtifactSection(filename, sectionRef, fallbackKeyword) {
+  const exists = state.artifacts.some((a) => a.filename === filename && a.exists);
+  if (!exists) {
+    showToast(`文件 ${filename} 尚未生成`, 2600);
+    return;
+  }
+  closeMetricDrawer();
+  const previewBtn = $("#btn-mode-preview");
+  if (previewBtn && !previewBtn.classList.contains("active")) {
+    previewBtn.click();
+  }
+  if (state.currentArtifact !== filename) {
+    await loadArtifact(filename);
+  }
+  const container = $("#artifact-preview");
+  if (!container) return;
+
+  let targetEl = null;
+  if (sectionRef) {
+    const secEsc = sectionRef.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const headingRe = new RegExp(`^\\s*(?:第\\s*)?${secEsc}(?:[\\.\\s、：:章篇节]|$)`, "i");
+    const headings = Array.from(container.querySelectorAll("h1, h2, h3, h4"));
+    targetEl = headings.find((h) => headingRe.test((h.textContent || "").trim())) || null;
+  }
+  if (!targetEl && fallbackKeyword) {
+    const kws = fallbackKeyword
+      .replace(/[（()）]/g, " ")
+      .split(/\s+/)
+      .filter((k) => k.length >= 2);
+    if (kws.length) {
+      const blocks = Array.from(container.querySelectorAll("h2, h3, h4, tr, p, li"));
+      targetEl = blocks.find((el) => kws.some((kw) => (el.textContent || "").includes(kw))) || null;
+    }
+  }
+  if (!targetEl) {
+    targetEl = container.firstElementChild;
+  }
+  if (targetEl) {
+    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    targetEl.classList.remove("artifact-jump-highlight");
+    void targetEl.offsetWidth;
+    targetEl.classList.add("artifact-jump-highlight");
+    setTimeout(() => targetEl.classList.remove("artifact-jump-highlight"), 2800);
+    showToast(`已定位到 ${filename}${sectionRef ? " §" + sectionRef : ""}`, 2200);
+  }
+}
+
   const linkHtml = m.url
     ? ` · <a class="prov-pop-link" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer">打开原始来源 ↗</a>`
     : "";
+  const artifactJumpsHtml = buildArtifactJumpHtml(`${m.source || ""} ${scVal || ""}`, m.short || m.name);
 
   const deltaBadgeHtml =
     sc !== "基准" && scCalc.delta_vs_base
@@ -1517,8 +1615,8 @@ function renderMetricDetail(metricId) {
     </div>
     ${scenTabsHtml}
     <div class="metric-section">
-      <div class="metric-section-label">计算公式</div>
-      ${renderKatexBox(m.formula_latex, m.formula)}
+      <div class="metric-section-label">计算公式${allUpstream.length ? ' <span class="muted" style="font-weight:400;">（悬停符号可双向高亮，点击符号直达对应指标）</span>' : ""}</div>
+      ${renderKatexBox(m.formula_latex_linked || m.formula_latex, m.formula, "formula-linked-box", true)}
     </div>
     <div class="metric-section">
       <div class="metric-section-label">本次公司具体计算（${sc}情景）${deltaBadgeHtml}</div>
@@ -1537,7 +1635,7 @@ function renderMetricDetail(metricId) {
     ${downstreamHtml}
     <div class="metric-section">
       <div class="metric-section-label">数据出处</div>
-      <div class="metric-box">${escapeHtml(m.source || "本次估值流水线")}${linkHtml}</div>
+      <div class="metric-box">${escapeHtml(m.source || "本次估值流水线")}${linkHtml}${artifactJumpsHtml}</div>
     </div>
   `;
 
@@ -1549,6 +1647,66 @@ function renderMetricDetail(metricId) {
   });
   body.querySelectorAll("[data-jump-metric]").forEach((btn) => {
     btn.addEventListener("click", () => navigateMetricDetail(btn.dataset.jumpMetric));
+  });
+
+  // Bidirectional hover highlight & click-to-jump between formula symbols and upstream cards
+  const formulaSymNodes = Array.from(body.querySelectorAll(".formula-linked-box [data-sym-ids]"));
+  const upstreamCardNodes = Array.from(body.querySelectorAll(".dag-io-card[data-jump-metric]"));
+
+  function clearSymHighlights() {
+    formulaSymNodes.forEach((el) => el.classList.remove("sym-active"));
+    upstreamCardNodes.forEach((el) => el.classList.remove("card-sym-active"));
+  }
+
+  function highlightForMetricId(targetId) {
+    clearSymHighlights();
+    if (!targetId) return;
+    formulaSymNodes.forEach((el) => {
+      const ids = (el.dataset.symIds || "").split(",").filter(Boolean);
+      if (ids.includes(targetId)) el.classList.add("sym-active");
+    });
+    upstreamCardNodes.forEach((el) => {
+      if (el.dataset.jumpMetric === targetId) el.classList.add("card-sym-active");
+    });
+  }
+
+  upstreamCardNodes.forEach((card) => {
+    const midTarget = card.dataset.jumpMetric;
+    card.addEventListener("mouseenter", () => highlightForMetricId(midTarget));
+    card.addEventListener("mouseleave", clearSymHighlights);
+  });
+
+  formulaSymNodes.forEach((symEl) => {
+    const ids = (symEl.dataset.symIds || "").split(",").filter(Boolean);
+    if (!ids.length) return;
+    const names = ids
+      .map((id) => state.metricsById.get(id))
+      .filter(Boolean)
+      .map((pm) => pm.short_name || pm.name);
+    if (names.length) {
+      symEl.setAttribute("title", `对应指标：${names.join(" / ")}（点击下钻查看）`);
+    }
+    symEl.addEventListener("mouseenter", () => {
+      clearSymHighlights();
+      // Highlight all occurrences of the same symbol group + all mapped upstream cards
+      formulaSymNodes.forEach((el) => {
+        const elIds = (el.dataset.symIds || "").split(",").filter(Boolean);
+        if (ids.some((id) => elIds.includes(id))) el.classList.add("sym-active");
+      });
+      upstreamCardNodes.forEach((card) => {
+        if (ids.includes(card.dataset.jumpMetric)) card.classList.add("card-sym-active");
+      });
+    });
+    symEl.addEventListener("mouseleave", clearSymHighlights);
+    symEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      navigateMetricDetail(ids[0]);
+    });
+  });
+  body.querySelectorAll("[data-jump-file]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      jumpToArtifactSection(btn.dataset.jumpFile, btn.dataset.jumpSec, btn.dataset.jumpKw)
+    );
   });
   body.querySelectorAll("[data-crumb-id]").forEach((btn) => {
     btn.addEventListener("click", () => navigateMetricDetail(btn.dataset.crumbId));
@@ -1575,9 +1733,9 @@ function getVisibleDagSubset(branch) {
     return { metrics: allMetrics, edges: allEdges };
   }
   const rootsByBranch = {
-    dcf: ["margin_of_safety", "equity_value", "buy_cap"],
-    irr: ["irr", "buy_cap"],
-    aux: ["reverse_dcf", "equity_bond", "relative_val"],
+    dcf: ["margin_of_safety", "mos_buy_price", "equity_value", "buy_cap"],
+    irr: ["irr", "return_buy_price", "buy_cap"],
+    aux: ["reverse_dcf", "equity_bond", "rel_pe_val", "rel_ev_ebit_val", "relative_val"],
   };
   const seeds = (rootsByBranch[branch] || []).filter((id) => state.metricsById.has(id));
   const keep = new Set(seeds);
@@ -1586,8 +1744,8 @@ function getVisibleDagSubset(branch) {
     const cur = queue.shift();
     for (const e of allEdges) {
       if (e.to === cur && !keep.has(e.from)) {
-        if (branch === "irr" && cur === "buy_cap" && e.from === "margin_of_safety") continue;
-        if (branch === "dcf" && cur === "buy_cap" && e.from === "irr") continue;
+        if (branch === "irr" && cur === "buy_cap" && (e.from === "margin_of_safety" || e.from === "mos_buy_price")) continue;
+        if (branch === "dcf" && cur === "buy_cap" && (e.from === "irr" || e.from === "return_buy_price")) continue;
         keep.add(e.from);
         queue.push(e.from);
       }
@@ -2168,6 +2326,7 @@ async function openSettingsModal() {
   $("#set-m-1d").value = s.llm_model_stage_1d || "";
   $("#set-m-2").value = s.llm_model_stage_2 || "";
   $("#set-m-3").value = s.llm_model_stage_3 || "";
+  $("#set-m-3b").value = s.llm_model_stage_3b || "";
   $("#set-m-4").value = s.llm_model_stage_4 || "";
   $("#set-tavily-key").value = s.tavily_api_key_masked || "";
   const ttlEl = $("#set-data-ttl-days");
@@ -2416,6 +2575,7 @@ document.addEventListener("DOMContentLoaded", () => {
         llm_model_stage_1d: $("#set-m-1d").value.trim(),
         llm_model_stage_2: $("#set-m-2").value.trim(),
         llm_model_stage_3: $("#set-m-3").value.trim(),
+        llm_model_stage_3b: $("#set-m-3b").value.trim(),
         llm_model_stage_4: $("#set-m-4").value.trim(),
         tavily_api_key: $("#set-tavily-key").value.trim(),
         data_ttl_days: parseInt($("#set-data-ttl-days").value || "7", 10),

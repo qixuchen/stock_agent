@@ -21,6 +21,7 @@ from stock_agent.config import Settings
 from stock_agent.engine.company_library import CompanyLibrary
 from stock_agent.engine.pre_stage4_audit import PreStage4AuditResult, run_pre_stage4_audit
 from stock_agent.engine.stage1_audit import build_stage1_coverage_dossier
+from stock_agent.engine.stage3b_diagnostics import build_stage3b_diagnostics
 from stock_agent.engine.stages import STAGES, render_stage_prompt
 from stock_agent.tools.toolkit import StageToolkit
 
@@ -123,6 +124,13 @@ class IsolatedStageSession:
             content = fpath.read_text(encoding="utf-8")
             input_sections.append(f"===== INPUT FILE: {fname} =====\n{content}\n===== END OF {fname} =====")
 
+        for fname in self.spec.optional_input_files:
+            assert fname not in self.spec.forbidden_files, f"Isolation violation: {fname}"
+            fpath = self.run_dir / fname
+            if fpath.exists():
+                content = fpath.read_text(encoding="utf-8")
+                input_sections.append(f"===== INPUT FILE: {fname} =====\n{content}\n===== END OF {fname} =====")
+
         user_parts = [stage_prompt]
         if extra_audit_banner:
             user_parts.append("\n\n" + extra_audit_banner)
@@ -178,6 +186,9 @@ class IsolatedStageSession:
                     )
             rework_parts.append("===== END OF SYSTEM_STAGE1D_REWORK_INSTRUCTIONS =====")
             audit_banner = "\n".join(rework_parts)
+        elif self.stage_id == "3b":
+            diag_3b = build_stage3b_diagnostics(self.run_dir)
+            audit_banner = diag_3b.prompt_banner
         elif self.stage_id == "4":
             audit: PreStage4AuditResult = run_pre_stage4_audit(self.run_dir)
             if not audit.passed:

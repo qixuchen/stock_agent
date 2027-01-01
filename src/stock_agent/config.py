@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     llm_model_stage_1d: str = Field(default="", alias="LLM_MODEL_STAGE_1D")
     llm_model_stage_2: str = Field(default="", alias="LLM_MODEL_STAGE_2")
     llm_model_stage_3: str = Field(default="", alias="LLM_MODEL_STAGE_3")
+    llm_model_stage_3b: str = Field(default="", alias="LLM_MODEL_STAGE_3B")
     llm_model_stage_4: str = Field(default="", alias="LLM_MODEL_STAGE_4")
 
     sec_user_agent: str = Field(
@@ -93,6 +94,7 @@ class Settings(BaseSettings):
             "1d": self.llm_model_stage_1d,
             "2": self.llm_model_stage_2,
             "3": self.llm_model_stage_3,
+            "3b": self.llm_model_stage_3b,
             "4": self.llm_model_stage_4,
         }
         override = mapping.get(stage_id, "").strip()
@@ -128,6 +130,7 @@ class Settings(BaseSettings):
             "llm_model_stage_1d",
             "llm_model_stage_2",
             "llm_model_stage_3",
+            "llm_model_stage_3b",
             "llm_model_stage_4",
             "sec_user_agent",
             "tavily_api_key",
@@ -183,6 +186,7 @@ class Settings(BaseSettings):
             "llm_model_stage_1d": self.llm_model_stage_1d,
             "llm_model_stage_2": self.llm_model_stage_2,
             "llm_model_stage_3": self.llm_model_stage_3,
+            "llm_model_stage_3b": self.llm_model_stage_3b,
             "llm_model_stage_4": self.llm_model_stage_4,
             "sec_user_agent": self.sec_user_agent,
             "tavily_api_key_configured": bool(self.tavily_api_key),
